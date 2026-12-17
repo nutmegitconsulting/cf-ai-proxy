@@ -21,5 +21,5 @@
     "AI_GATEWAY_BASE_URL": "https://gateway.ai.cloudflare.com/v1/REPLACE_ACCOUNT_ID/REPLACE_GATEWAY_ID/compat",
     "DEFAULT_MODEL_CATALOG_JSON": "[]"
   }
-  // Secret CLOUDFLARE_AI_API_TOKEN: injected server-side via `wrangler secret put CLOUDFLARE_AI_API_TOKEN`.
+  // Secret MASTER_KEY: used to encrypt/decrypt per-team and per-user AI Gateway tokens in KV.
 }

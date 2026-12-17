@@ -1,18 +1,32 @@
 import {
   CATALOG_KV_KEY,
-  CatalogEnv,
   loadCatalog,
   parseCatalogJson,
   resetCatalogCache,
 } from "./catalog";
 import {
-  loadUserRules,
-  saveUserRules,
-  UserGatewayRule,
-  UsersEnv,
-} from "./users";
+  AssignmentsConfig,
+  BaseConfig,
+  EffectiveEnv,
+  loadAssignments,
+  loadBaseConfig,
+  parseAssignmentsJson,
+  resolveEffective,
+  saveAssignments,
+  saveBaseConfig,
+} from "./effective";
+import {
+  baseSecretKey,
+  deleteSealedToken,
+  hasSealedToken,
+  putSealedToken,
+  teamSecretKey,
+  userSecretKey,
+} from "./secrets";
+import { loadTeams, saveTeams, TeamRule } from "./teams";
+import { loadUserRules, saveUserRules, UserGatewayRule } from "./users";
 
-export type AdminEnv = CatalogEnv & UsersEnv;
+export type AdminEnv = EffectiveEnv;
 
 function escapeHtml(value: string): string {
   return value
@@ -31,7 +45,13 @@ function resolvePrefix(request: Request): string {
   return raw.replace(/\/+$/, "") || "/admin";
 }
 
-function htmlPage(title: string, prefix: string, active: "users" | "models", body: string, status = 200): Response {
+function htmlPage(
+  title: string,
+  prefix: string,
+  active: "users" | "teams" | "base" | "models",
+  body: string,
+  status = 200
+): Response {
   const navLink = (href: string, label: string, isCurrent: boolean) =>
     `<a href="${escapeHtml(href)}"${isCurrent ? ' aria-current="page" style="font-weight:600;color:var(--fg)"' : ""}>${escapeHtml(label)}</a>`;
 
@@ -55,7 +75,7 @@ function htmlPage(title: string, prefix: string, active: "users" | "models", bod
   th { background:var(--surface); }
   label { display:block; margin:.65rem 0 .2rem; }
   input,select,textarea { font:inherit; max-width:100%; box-sizing:border-box; background:var(--surface); color:var(--fg); border:1px solid var(--field-line); border-radius:4px; padding:.35rem .5rem; }
-  input[type=text],input[type=url],textarea { width:34rem; }
+  input[type=text],input[type=password],input[type=url],select,textarea { width:34rem; }
   textarea { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
   .muted { color:var(--muted); }
   .warn { color:var(--warn); }
@@ -71,8 +91,10 @@ function htmlPage(title: string, prefix: string, active: "users" | "models", bod
   @media (pointer:coarse), (max-width:40rem) { input,select,button,nav a { min-height:44px; } }
 </style></head><body>
 <nav>
-  ${navLink(`${prefix}/users`, "Users & Gateways", active === "users")}
-  ${navLink(`${prefix}/models`, "Model Catalog", active === "models")}
+  ${navLink(`${prefix}/users`, "Users", active === "users")}
+  ${navLink(`${prefix}/teams`, "Teams", active === "teams")}
+  ${navLink(`${prefix}/base`, "Base Config", active === "base")}
+  ${navLink(`${prefix}/models`, "Models", active === "models")}
 </nav>
 <h1>${escapeHtml(title)}</h1>${body}</body></html>`;
 
@@ -143,41 +165,54 @@ function formatExtraHeadersForForm(headers?: Record<string, string>): string {
     .join("\n");
 }
 
+function parseModelsListInput(raw: string): string[] | undefined {
+  const items = raw
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? Array.from(new Set(items)) : undefined;
+}
+
 async function renderUsersPage(
   request: Request,
   env: AdminEnv,
-  prefix: string,
-  editUser?: string,
-  notice?: string
+  prefix: string
 ): Promise<Response> {
   const url = new URL(request.url);
-  const rules = await loadUserRules(env);
-  const targetEdit = editUser ?? url.searchParams.get("edit")?.trim() ?? "";
+  const [rules, teams] = await Promise.all([loadUserRules(env), loadTeams(env)]);
+  const targetEdit = url.searchParams.get("edit")?.trim() ?? "";
   const editing = rules.find((r) => r.user === targetEdit);
 
   const savedBanner =
-    notice ??
-    (url.searchParams.get("saved") === "1"
+    url.searchParams.get("saved") === "1"
       ? "User gateway rule saved."
       : url.searchParams.get("deleted") === "1"
         ? "User gateway rule deleted."
-        : "");
+        : "";
+
+  const effectiveList = await Promise.all(
+    rules.map((r) => resolveEffective(r.user, env, { label: r.label, includeToken: false }))
+  );
 
   const rows =
     rules.length === 0
-      ? `<tr><td colspan="6" class="muted">No per-user rules configured. All users fall back to the default AI Gateway.</td></tr>`
+      ? `<tr><td colspan="7" class="muted">No per-user rules configured. Users inherit team/base defaults via assignments.</td></tr>`
       : rules
-          .map((r) => {
-            const headersSummary = r.extra_headers
-              ? Object.entries(r.extra_headers)
-                  .map(([k, v]) => `${k}: ${v}`)
-                  .join(", ")
-              : "";
+          .map((r, i) => {
+            const eff = effectiveList[i];
+            const teamDisplay = eff.team
+              ? `<code>${escapeHtml(eff.team.id)}</code> <span class="muted">(${escapeHtml(eff.teamSource)})</span>`
+              : `<span class="muted">none</span>`;
+            const gwDisplay = eff.gateway
+              ? `<code>${escapeHtml(eff.gateway)}</code> <span class="muted">(${escapeHtml(eff.gatewaySource)})</span>`
+              : `<span class="muted">unconfigured</span>`;
+            const tokenClass = eff.tokenSource === "none" ? "warn" : "ok";
             return `<tr>
-              <td><code>${escapeHtml(r.user)}</code></td>
-              <td>${r.label ? escapeHtml(r.label) : '<span class="muted">—</span>'}</td>
-              <td>${r.gateway_base_url ? `<code>${escapeHtml(r.gateway_base_url)}</code>` : r.gateway_id ? `<code>${escapeHtml(r.gateway_id)}</code>` : '<span class="muted">default</span>'}</td>
-              <td>${headersSummary ? `<code>${escapeHtml(headersSummary)}</code>` : '<span class="muted">—</span>'}</td>
+              <td><code>${escapeHtml(r.user)}</code>${r.label ? `<div class="muted">${escapeHtml(r.label)}</div>` : ""}</td>
+              <td>${teamDisplay}</td>
+              <td>${gwDisplay}</td>
+              <td><span class="${tokenClass}">${escapeHtml(eff.tokenSource)}</span></td>
+              <td>${r.extra_headers ? `<code>${escapeHtml(Object.keys(r.extra_headers).join(", "))}</code>` : '<span class="muted">—</span>'}</td>
               <td>${r.disabled ? '<span class="warn">disabled</span>' : '<span class="ok">active</span>'}</td>
               <td>
                 <a href="${escapeHtml(`${prefix}/users?edit=${encodeURIComponent(r.user)}`)}">Edit</a>
@@ -191,29 +226,45 @@ async function renderUsersPage(
           })
           .join("");
 
+  const teamOptions = [
+    `<option value="">(Inherit via assignments / default)</option>`,
+    ...teams.map(
+      (t) =>
+        `<option value="${escapeHtml(t.id)}"${editing?.team_id === t.id ? " selected" : ""}>${escapeHtml(t.name)} (${escapeHtml(t.id)})</option>`
+    ),
+  ].join("");
+
   const body = `
     ${savedBanner ? `<div class="banner ok">${escapeHtml(savedBanner)}</div>` : ""}
-    <p class="muted">Per-user AI Gateway routing stored in <code>users.json</code> (KV). Unlisted users use the default gateway.</p>
+    <p class="muted">Effective resolution order: <strong>User Override &gt; Resolved Team &gt; Base Config</strong>.</p>
     <div class="scroll">
       <table>
-        <thead><tr><th>User (sub)</th><th>Label</th><th>Gateway</th><th>Extra Headers</th><th>Status</th><th>Actions</th></tr></thead>
+        <thead><tr><th>User</th><th>Effective Team</th><th>Effective Gateway</th><th>Token Source</th><th>Extra Headers</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
-    <h2>${editing ? `Edit rule: ${escapeHtml(editing.user)}` : "Add / Update User Gateway Rule"}</h2>
+    <h2>${editing ? `Edit rule: ${escapeHtml(editing.user)}` : "Add / Update User Rule"}</h2>
     <form method="post" action="${escapeHtml(`${prefix}/users`)}">
       <input type="hidden" name="action" value="save">
       <label for="user">User ID (<code>X-AF-User</code> / Access sub)</label>
       <input id="user" name="user" type="text" required value="${escapeHtml(editing?.user ?? "")}">
 
-      <label for="label">Label (optional display name / email, sent as <code>X-AF-User-Label</code>)</label>
+      <label for="label">Label (optional email / display name, sent as <code>X-AF-User-Label</code>)</label>
       <input id="label" name="label" type="text" value="${escapeHtml(editing?.label ?? "")}">
 
-      <label for="gateway_id">AI Gateway ID slug (uses <code>AI_GATEWAY_ACCOUNT_ID</code>)</label>
+      <label for="team_id">Team Override</label>
+      <select id="team_id" name="team_id">${teamOptions}</select>
+
+      <label for="gateway_id">AI Gateway ID slug override (optional, uses <code>AI_GATEWAY_ACCOUNT_ID</code>)</label>
       <input id="gateway_id" name="gateway_id" type="text" value="${escapeHtml(editing?.gateway_id ?? "")}">
 
-      <label for="gateway_base_url">Custom Gateway Base URL (optional override)</label>
+      <label for="gateway_base_url">Custom Gateway Base URL override (optional)</label>
       <input id="gateway_base_url" name="gateway_base_url" type="url" value="${escapeHtml(editing?.gateway_base_url ?? "")}">
+
+      <label for="api_token">Per-user AI Gateway API Token override (write-only, encrypted with <code>MASTER_KEY</code>; blank = inherit)</label>
+      <input id="api_token" name="api_token" type="password" autocomplete="new-password" placeholder="Enter new token to set/rotate">
+
+      <label><input type="checkbox" name="clear_token" value="1"> Clear stored user token override</label>
 
       <label for="extra_headers">Extra Headers (optional, one <code>Key: Value</code> per line or JSON object)</label>
       <textarea id="extra_headers" name="extra_headers" rows="3">${escapeHtml(formatExtraHeadersForForm(editing?.extra_headers))}</textarea>
@@ -223,7 +274,7 @@ async function renderUsersPage(
       <div><button type="submit">${editing ? "Update Rule" : "Save Rule"}</button></div>
     </form>`;
 
-  return htmlPage("AI Proxy · Users & Gateways", prefix, "users", body);
+  return htmlPage("AI Proxy · Users", prefix, "users", body);
 }
 
 async function handleUsersPost(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
@@ -256,6 +307,7 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
   if (action === "delete") {
     const next = rules.filter((r) => r.user !== user);
     await saveUserRules(env, next);
+    await deleteSealedToken(env.MODEL_CATALOG_KV, userSecretKey(user));
     return redirect(`${prefix}/users?deleted=1`);
   }
 
@@ -273,7 +325,25 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
     );
   }
 
+  const apiToken = String(form.get("api_token") ?? "").trim();
+  const clearToken = form.get("clear_token") === "1";
+  if (apiToken) {
+    if (!env.MASTER_KEY) {
+      return htmlPage(
+        "MASTER_KEY Missing",
+        prefix,
+        "users",
+        `<p class="warn">MASTER_KEY secret is not configured on cf-ai-proxy.</p>`,
+        500
+      );
+    }
+    await putSealedToken(env.MODEL_CATALOG_KV, env.MASTER_KEY, userSecretKey(user), apiToken);
+  } else if (clearToken) {
+    await deleteSealedToken(env.MODEL_CATALOG_KV, userSecretKey(user));
+  }
+
   const label = String(form.get("label") ?? "").trim();
+  const teamId = String(form.get("team_id") ?? "").trim();
   const gatewayId = String(form.get("gateway_id") ?? "").trim();
   const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
   const disabled = form.get("disabled") === "1";
@@ -281,6 +351,7 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
   const rule: UserGatewayRule = {
     user,
     ...(label ? { label } : {}),
+    ...(teamId ? { team_id: teamId } : {}),
     ...(gatewayId ? { gateway_id: gatewayId } : {}),
     ...(gatewayBaseUrl ? { gateway_base_url: gatewayBaseUrl } : {}),
     ...(extraHeaders ? { extra_headers: extraHeaders } : {}),
@@ -297,6 +368,275 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
 
   await saveUserRules(env, next);
   return redirect(`${prefix}/users?saved=1`);
+}
+
+async function renderTeamsPage(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
+  const url = new URL(request.url);
+  const [teams, assignments] = await Promise.all([loadTeams(env), loadAssignments(env)]);
+  const targetEdit = url.searchParams.get("edit")?.trim() ?? "";
+  const editing = teams.find((t) => t.id === targetEdit);
+
+  const banner =
+    url.searchParams.get("saved") === "1"
+      ? "Team saved."
+      : url.searchParams.get("deleted") === "1"
+        ? "Team deleted."
+        : url.searchParams.get("assignments_saved") === "1"
+          ? "Assignments saved."
+          : "";
+
+  const tokenFlags = await Promise.all(
+    teams.map((t) => hasSealedToken(env.MODEL_CATALOG_KV, teamSecretKey(t.id)))
+  );
+
+  const rows =
+    teams.length === 0
+      ? `<tr><td colspan="6" class="muted">No teams configured yet.</td></tr>`
+      : teams
+          .map((t, i) => {
+            const gw = t.gateway_base_url
+              ? `<code>${escapeHtml(t.gateway_base_url)}</code>`
+              : t.gateway_id
+                ? `<code>${escapeHtml(t.gateway_id)}</code>`
+                : '<span class="muted">base / env</span>';
+            const models = t.models?.length
+              ? `<code>${escapeHtml(t.models.join(", "))}</code>`
+              : '<span class="muted">all catalog models</span>';
+            const tokenStatus = tokenFlags[i]
+              ? '<span class="ok">configured</span>'
+              : '<span class="muted">inherit base</span>';
+            return `<tr>
+              <td><code>${escapeHtml(t.id)}</code>${t.is_default ? ' <span class="ok">(default)</span>' : ""}</td>
+              <td>${escapeHtml(t.name)}</td>
+              <td>${gw}</td>
+              <td>${models}</td>
+              <td>${tokenStatus}</td>
+              <td>
+                <a href="${escapeHtml(`${prefix}/teams?edit=${encodeURIComponent(t.id)}`)}">Edit</a>
+                <form class="inline" method="post" action="${escapeHtml(`${prefix}/teams`)}">
+                  <input type="hidden" name="action" value="delete">
+                  <input type="hidden" name="id" value="${escapeHtml(t.id)}">
+                  <button type="submit" class="danger">Delete</button>
+                </form>
+              </td>
+            </tr>`;
+          })
+          .join("");
+
+  const body = `
+    ${banner ? `<div class="banner ok">${escapeHtml(banner)}</div>` : ""}
+    <p class="muted">Teams group users onto shared AI Gateways, encrypted API tokens, and optional model subsets.</p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Team ID</th><th>Name</th><th>Gateway</th><th>Allowed Models</th><th>Token</th><th>Actions</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <h2>${editing ? `Edit Team: ${escapeHtml(editing.id)}` : "Add / Update Team"}</h2>
+    <form method="post" action="${escapeHtml(`${prefix}/teams`)}">
+      <input type="hidden" name="action" value="save">
+      <label for="id">Team ID (slug, e.g. <code>engineering</code>)</label>
+      <input id="id" name="id" type="text" required value="${escapeHtml(editing?.id ?? "")}">
+
+      <label for="name">Display Name</label>
+      <input id="name" name="name" type="text" required value="${escapeHtml(editing?.name ?? "")}">
+
+      <label for="gateway_id">AI Gateway ID slug (uses <code>AI_GATEWAY_ACCOUNT_ID</code>)</label>
+      <input id="gateway_id" name="gateway_id" type="text" value="${escapeHtml(editing?.gateway_id ?? "")}">
+
+      <label for="gateway_base_url">Custom Gateway Base URL (optional override)</label>
+      <input id="gateway_base_url" name="gateway_base_url" type="url" value="${escapeHtml(editing?.gateway_base_url ?? "")}">
+
+      <label for="models">Allowed Models (optional, comma or newline separated; blank = full catalog)</label>
+      <textarea id="models" name="models" rows="2">${escapeHtml(editing?.models?.join(", ") ?? "")}</textarea>
+
+      <label for="api_token">AI Gateway API Token (write-only, encrypted with <code>MASTER_KEY</code>; leave blank to keep existing)</label>
+      <input id="api_token" name="api_token" type="password" autocomplete="new-password" placeholder="Enter new token to set/rotate">
+
+      <label><input type="checkbox" name="clear_token" value="1"> Clear stored team token</label>
+      <label><input type="checkbox" name="is_default" value="1"${editing?.is_default ? " checked" : ""}> Default team</label>
+
+      <div><button type="submit">${editing ? "Update Team" : "Save Team"}</button></div>
+    </form>
+
+    <h2>Team Assignments (<code>assignments.json</code>)</h2>
+    <p class="muted">Assign users or email domains to teams automatically: <code>users[sub|email] &gt; domains[domain] &gt; default</code>.</p>
+    <form method="post" action="${escapeHtml(`${prefix}/teams`)}">
+      <input type="hidden" name="action" value="save_assignments">
+      <label for="assignments_json">Assignments JSON (<code>{ default?, users: {}, domains: {} }</code>)</label>
+      <textarea id="assignments_json" name="assignments_json" rows="8">${escapeHtml(JSON.stringify(assignments, null, 2))}</textarea>
+      <div><button type="submit">Save Assignments</button></div>
+    </form>`;
+
+  return htmlPage("AI Proxy · Teams", prefix, "teams", body);
+}
+
+async function handleTeamsPost(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
+  if (!env.MODEL_CATALOG_KV) {
+    return htmlPage(
+      "Storage Unavailable",
+      prefix,
+      "teams",
+      `<p class="warn">MODEL_CATALOG_KV binding is not configured.</p>`,
+      500
+    );
+  }
+
+  const form = await request.formData();
+  const action = String(form.get("action") ?? "save").trim();
+
+  if (action === "save_assignments") {
+    let parsed: AssignmentsConfig;
+    try {
+      parsed = parseAssignmentsJson(String(form.get("assignments_json") ?? "{}"));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid assignments JSON";
+      return htmlPage(
+        "Invalid Assignments JSON",
+        prefix,
+        "teams",
+        `<p class="warn">${escapeHtml(msg)}</p><p><a href="${escapeHtml(`${prefix}/teams`)}">Back</a></p>`,
+        400
+      );
+    }
+    await saveAssignments(env, parsed);
+    return redirect(`${prefix}/teams?assignments_saved=1`);
+  }
+
+  const id = String(form.get("id") ?? "").trim();
+  if (!id) {
+    return htmlPage(
+      "Invalid Request",
+      prefix,
+      "teams",
+      `<p class="warn">Team ID is required.</p><p><a href="${escapeHtml(`${prefix}/teams`)}">Back</a></p>`,
+      400
+    );
+  }
+
+  const teams = await loadTeams(env);
+
+  if (action === "delete") {
+    await saveTeams(
+      env,
+      teams.filter((t) => t.id !== id)
+    );
+    await deleteSealedToken(env.MODEL_CATALOG_KV, teamSecretKey(id));
+    return redirect(`${prefix}/teams?deleted=1`);
+  }
+
+  const name = String(form.get("name") ?? "").trim() || id;
+  const gatewayId = String(form.get("gateway_id") ?? "").trim();
+  const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
+  const models = parseModelsListInput(String(form.get("models") ?? ""));
+  const isDefault = form.get("is_default") === "1";
+  const apiToken = String(form.get("api_token") ?? "").trim();
+  const clearToken = form.get("clear_token") === "1";
+
+  if (apiToken) {
+    if (!env.MASTER_KEY) {
+      return htmlPage(
+        "MASTER_KEY Missing",
+        prefix,
+        "teams",
+        `<p class="warn">MASTER_KEY secret is not configured on cf-ai-proxy.</p>`,
+        500
+      );
+    }
+    await putSealedToken(env.MODEL_CATALOG_KV, env.MASTER_KEY, teamSecretKey(id), apiToken);
+  } else if (clearToken) {
+    await deleteSealedToken(env.MODEL_CATALOG_KV, teamSecretKey(id));
+  }
+
+  const team: TeamRule = {
+    id,
+    name,
+    ...(gatewayId ? { gateway_id: gatewayId } : {}),
+    ...(gatewayBaseUrl ? { gateway_base_url: gatewayBaseUrl } : {}),
+    ...(models ? { models } : {}),
+    ...(isDefault ? { is_default: true } : {}),
+  };
+
+  const next = teams.map((t) => (isDefault && t.id !== id ? { ...t, is_default: undefined } : t));
+  const idx = next.findIndex((t) => t.id === id);
+  if (idx >= 0) {
+    next[idx] = team;
+  } else {
+    next.push(team);
+  }
+
+  await saveTeams(env, next);
+  return redirect(`${prefix}/teams?saved=1`);
+}
+
+async function renderBasePage(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
+  const url = new URL(request.url);
+  const saved = url.searchParams.get("saved") === "1";
+  const [base, hasToken] = await Promise.all([
+    loadBaseConfig(env),
+    hasSealedToken(env.MODEL_CATALOG_KV, baseSecretKey()),
+  ]);
+
+  const body = `
+    ${saved ? '<div class="banner ok">Base configuration saved.</div>' : ""}
+    <p class="muted">Global fallback AI Gateway and encrypted token (<code>secret:base</code>) used when neither the user nor their team specifies one.</p>
+    <p>Base token status: ${hasToken ? '<span class="ok">configured</span>' : '<span class="warn">not set</span>'}</p>
+    <form method="post" action="${escapeHtml(`${prefix}/base`)}">
+      <label for="gateway_id">Default AI Gateway ID slug (uses <code>AI_GATEWAY_ACCOUNT_ID</code>)</label>
+      <input id="gateway_id" name="gateway_id" type="text" value="${escapeHtml(base.gateway_id ?? "")}">
+
+      <label for="gateway_base_url">Custom Default Gateway Base URL (optional override)</label>
+      <input id="gateway_base_url" name="gateway_base_url" type="url" value="${escapeHtml(base.gateway_base_url ?? "")}">
+
+      <label for="api_token">Base AI Gateway API Token (write-only, encrypted with <code>MASTER_KEY</code>; blank = keep existing)</label>
+      <input id="api_token" name="api_token" type="password" autocomplete="new-password" placeholder="Enter new token to set/rotate">
+
+      <label><input type="checkbox" name="clear_token" value="1"> Clear stored base token</label>
+
+      <div><button type="submit">Save Base Config</button></div>
+    </form>`;
+
+  return htmlPage("AI Proxy · Base Config", prefix, "base", body);
+}
+
+async function handleBasePost(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
+  if (!env.MODEL_CATALOG_KV) {
+    return htmlPage(
+      "Storage Unavailable",
+      prefix,
+      "base",
+      `<p class="warn">MODEL_CATALOG_KV binding is not configured.</p>`,
+      500
+    );
+  }
+
+  const form = await request.formData();
+  const gatewayId = String(form.get("gateway_id") ?? "").trim();
+  const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
+  const apiToken = String(form.get("api_token") ?? "").trim();
+  const clearToken = form.get("clear_token") === "1";
+
+  if (apiToken) {
+    if (!env.MASTER_KEY) {
+      return htmlPage(
+        "MASTER_KEY Missing",
+        prefix,
+        "base",
+        `<p class="warn">MASTER_KEY secret is not configured on cf-ai-proxy.</p>`,
+        500
+      );
+    }
+    await putSealedToken(env.MODEL_CATALOG_KV, env.MASTER_KEY, baseSecretKey(), apiToken);
+  } else if (clearToken) {
+    await deleteSealedToken(env.MODEL_CATALOG_KV, baseSecretKey());
+  }
+
+  const next: BaseConfig = {
+    ...(gatewayId ? { gateway_id: gatewayId } : {}),
+    ...(gatewayBaseUrl ? { gateway_base_url: gatewayBaseUrl } : {}),
+  };
+  await saveBaseConfig(env, next);
+  return redirect(`${prefix}/base?saved=1`);
 }
 
 async function renderModelsPage(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
@@ -395,6 +735,22 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
     return handleUsersPost(request, env, prefix);
   }
 
+  if (request.method === "GET" && path === "/admin/teams") {
+    return renderTeamsPage(request, env, prefix);
+  }
+
+  if (request.method === "POST" && path === "/admin/teams") {
+    return handleTeamsPost(request, env, prefix);
+  }
+
+  if (request.method === "GET" && path === "/admin/base") {
+    return renderBasePage(request, env, prefix);
+  }
+
+  if (request.method === "POST" && path === "/admin/base") {
+    return handleBasePost(request, env, prefix);
+  }
+
   if (request.method === "GET" && path === "/admin/models") {
     return renderModelsPage(request, env, prefix);
   }
@@ -407,7 +763,7 @@ export async function handleAdmin(request: Request, env: AdminEnv): Promise<Resp
     "Not Found",
     prefix,
     "users",
-    `<p class="warn">Unknown admin route.</p><p><a href="${escapeHtml(`${prefix}/users`)}">Go to Users &amp; Gateways</a></p>`,
+    `<p class="warn">Unknown admin route.</p><p><a href="${escapeHtml(`${prefix}/users`)}">Go to Users</a></p>`,
     404
   );
 }

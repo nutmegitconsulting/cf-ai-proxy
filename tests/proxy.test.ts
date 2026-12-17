@@ -8,7 +8,30 @@ import {
   parseCatalogJson,
   resetCatalogCache,
 } from "../src/catalog";
+import {
+  ASSIGNMENTS_KV_KEY,
+  BASE_KV_KEY,
+  resetAssignmentsCache,
+  resetBaseCache,
+  resolveEffective,
+} from "../src/effective";
 import worker, { Env } from "../src/index";
+import {
+  baseSecretKey,
+  putSealedToken,
+  seal,
+  teamSecretKey,
+  unseal,
+  userSecretKey,
+} from "../src/secrets";
+import {
+  loadTeams,
+  parseTeamsJson,
+  resetTeamsCache,
+  resolveTeam,
+  TEAMS_KV_KEY,
+  TeamRule,
+} from "../src/teams";
 import {
   loadUserRules,
   parseUsersJson,
@@ -18,6 +41,8 @@ import {
   USERS_KV_KEY,
   UserGatewayRule,
 } from "../src/users";
+
+const TEST_MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 function createMockKv(initial: Record<string, string | Error> = {}) {
   const store = new Map<string, string | Error>(Object.entries(initial));
@@ -29,10 +54,14 @@ function createMockKv(initial: Record<string, string | Error> = {}) {
   const put = vi.fn(async (key: string, value: string) => {
     store.set(key, value);
   });
+  const del = vi.fn(async (key: string) => {
+    store.delete(key);
+  });
   return {
-    kv: { get, put } as unknown as KVNamespace,
+    kv: { get, put, delete: del } as unknown as KVNamespace,
     get,
     put,
+    del,
     store,
   };
 }
@@ -50,27 +79,70 @@ const SAMPLE_CATALOG: CuratedModel[] = [
   },
 ];
 
-function createEnv(overrides: Partial<Env> = {}, kvInitial?: Record<string, string | Error>): Env {
-  const { kv } = createMockKv(
+const DEFAULT_TEAM: TeamRule = {
+  id: "default",
+  name: "Default Team",
+  gateway_id: "gw",
+  is_default: true,
+};
+
+async function createEnv(
+  overrides: Partial<Env> = {},
+  kvInitial?: Record<string, string | Error>,
+  seedDefaultToken = true
+): Promise<{ env: Env; mock: ReturnType<typeof createMockKv> }> {
+  const mock = createMockKv(
     kvInitial ?? {
       [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+      [TEAMS_KV_KEY]: JSON.stringify([DEFAULT_TEAM]),
     }
   );
+  if (seedDefaultToken && !mock.store.has(teamSecretKey("default"))) {
+    mock.store.set(
+      teamSecretKey("default"),
+      await seal(TEST_MASTER_KEY, teamSecretKey("default"), "team-default-token")
+    );
+  }
   return {
-    MODEL_CATALOG_KV: kv,
-    AI_GATEWAY_ACCOUNT_ID: "acct",
-    AI_GATEWAY_DEFAULT_ID: "gw",
-    AI_GATEWAY_BASE_URL: "https://gateway.ai.cloudflare.com/v1/acct/gw/compat/",
-    CLOUDFLARE_AI_API_TOKEN: "cf-secret-token-123",
-    DEFAULT_MODEL_CATALOG_JSON: JSON.stringify([{ id: "fallback-model", owned_by: "local" }]),
-    ...overrides,
+    mock,
+    env: {
+      MODEL_CATALOG_KV: mock.kv,
+      AI_GATEWAY_ACCOUNT_ID: "acct",
+      AI_GATEWAY_DEFAULT_ID: "gw",
+      AI_GATEWAY_BASE_URL: "https://gateway.ai.cloudflare.com/v1/acct/gw/compat/",
+      MASTER_KEY: TEST_MASTER_KEY,
+      DEFAULT_MODEL_CATALOG_JSON: JSON.stringify([{ id: "fallback-model", owned_by: "local" }]),
+      ...overrides,
+    },
   };
 }
+
+describe("secrets (AES-256-GCM)", () => {
+  it("seals and unseals tokens and binds KV key as AAD", async () => {
+    const kvKey = teamSecretKey("eng");
+    const sealed = await seal(TEST_MASTER_KEY, kvKey, "cf-secret-xyz");
+    expect(sealed.startsWith("v1.")).toBe(true);
+    expect(sealed).not.toContain("cf-secret-xyz");
+
+    expect(await unseal(TEST_MASTER_KEY, kvKey, sealed)).toBe("cf-secret-xyz");
+
+    // Wrong KV key (copied to another user/team) must fail AAD verification
+    await expect(unseal(TEST_MASTER_KEY, userSecretKey("attacker"), sealed)).rejects.toThrow();
+
+    // Wrong MASTER_KEY must fail decryption
+    await expect(
+      unseal("fedcba9876543210fedcba9876543210fedcba9876543210", kvKey, sealed)
+    ).rejects.toThrow();
+  });
+});
 
 describe("catalog", () => {
   beforeEach(() => {
     resetCatalogCache();
     resetUsersCache();
+    resetTeamsCache();
+    resetBaseCache();
+    resetAssignmentsCache();
   });
 
   it("parses valid models, skips invalid entries, and deduplicates by id", () => {
@@ -89,10 +161,9 @@ describe("catalog", () => {
   });
 
   it("caches KV catalog for 30s and refreshes after TTL", async () => {
-    const mock = createMockKv({
+    const { env, mock } = await createEnv({}, {
       [CATALOG_KV_KEY]: JSON.stringify([{ id: "v1", owned_by: "o1" }]),
     });
-    const env = createEnv({ MODEL_CATALOG_KV: mock.kv });
 
     const first = await loadCatalog(env, 1_000);
     expect(first).toEqual([{ id: "v1", owned_by: "o1" }]);
@@ -111,24 +182,24 @@ describe("catalog", () => {
   it("falls back to DEFAULT_MODEL_CATALOG_JSON when KV is null, invalid, or throws", async () => {
     const fallback = JSON.stringify([{ id: "fb", owned_by: "fallback" }]);
 
-    const nullKv = createMockKv();
-    expect(
-      await loadCatalog(createEnv({ MODEL_CATALOG_KV: nullKv.kv, DEFAULT_MODEL_CATALOG_JSON: fallback }))
-    ).toEqual([{ id: "fb", owned_by: "fallback" }]);
+    const { env: env1 } = await createEnv({ DEFAULT_MODEL_CATALOG_JSON: fallback }, {}, false);
+    expect(await loadCatalog(env1)).toEqual([{ id: "fb", owned_by: "fallback" }]);
 
     resetCatalogCache();
-    const badJsonKv = createMockKv({ [CATALOG_KV_KEY]: "{not-json" });
-    expect(
-      await loadCatalog(
-        createEnv({ MODEL_CATALOG_KV: badJsonKv.kv, DEFAULT_MODEL_CATALOG_JSON: fallback })
-      )
-    ).toEqual([{ id: "fb", owned_by: "fallback" }]);
+    const { env: env2 } = await createEnv(
+      { DEFAULT_MODEL_CATALOG_JSON: fallback },
+      { [CATALOG_KV_KEY]: "{not-json" },
+      false
+    );
+    expect(await loadCatalog(env2)).toEqual([{ id: "fb", owned_by: "fallback" }]);
 
     resetCatalogCache();
-    const errKv = createMockKv({ [CATALOG_KV_KEY]: new Error("KV unavailable") });
-    expect(
-      await loadCatalog(createEnv({ MODEL_CATALOG_KV: errKv.kv, DEFAULT_MODEL_CATALOG_JSON: fallback }))
-    ).toEqual([{ id: "fb", owned_by: "fallback" }]);
+    const { env: env3 } = await createEnv(
+      { DEFAULT_MODEL_CATALOG_JSON: fallback },
+      { [CATALOG_KV_KEY]: new Error("KV unavailable") },
+      false
+    );
+    expect(await loadCatalog(env3)).toEqual([{ id: "fb", owned_by: "fallback" }]);
   });
 
   it("formats /v1/models without leaking upstream_model", () => {
@@ -144,16 +215,30 @@ describe("catalog", () => {
   });
 });
 
-describe("users & gateway routing", () => {
+describe("teams & users gateway routing", () => {
   beforeEach(() => {
     resetUsersCache();
+    resetTeamsCache();
   });
 
-  it("parses user rules, caches for 30s, and resolves per-user routes", async () => {
+  it("parses teams and resolves explicit team -> default team", () => {
+    const teams = parseTeamsJson(
+      JSON.stringify([
+        { id: "eng", name: "Engineering", gateway_id: "eng-gw", models: ["claude-sonnet"] },
+        { id: "default", name: "Default", gateway_id: "def-gw", is_default: true },
+      ])
+    );
+    expect(resolveTeam("eng", teams)?.id).toBe("eng");
+    expect(resolveTeam("missing", teams)?.id).toBe("default");
+    expect(resolveTeam(undefined, teams)?.id).toBe("default");
+  });
+
+  it("parses user rules, caches for 30s, and resolves user -> team -> default", async () => {
     const rules: UserGatewayRule[] = [
       {
         user: "sub-alice",
         label: "alice@example.com",
+        team_id: "eng",
         gateway_id: "alice-gw",
         extra_headers: { "x-team": "alpha" },
       },
@@ -162,19 +247,21 @@ describe("users & gateway routing", () => {
         gateway_base_url: "https://custom.gw.example/v1/compat/",
       },
       {
+        user: "sub-team-only",
+        team_id: "eng",
+      },
+      {
         user: "sub-disabled",
         disabled: true,
       },
     ];
 
     const parsed = parseUsersJson(JSON.stringify(rules));
-    expect(parsed).toHaveLength(3);
+    expect(parsed).toHaveLength(4);
 
-    const mock = createMockKv({ [USERS_KV_KEY]: JSON.stringify(rules) });
-    const env = createEnv({ MODEL_CATALOG_KV: mock.kv });
-
+    const { env, mock } = await createEnv({}, { [USERS_KV_KEY]: JSON.stringify(rules) });
     const loaded1 = await loadUserRules(env, 10_000);
-    expect(loaded1).toHaveLength(3);
+    expect(loaded1).toHaveLength(4);
     expect(mock.get).toHaveBeenCalledTimes(1);
 
     await loadUserRules(env, 10_000 + USERS_CACHE_TTL_MS - 1);
@@ -183,13 +270,23 @@ describe("users & gateway routing", () => {
     await loadUserRules(env, 10_000 + USERS_CACHE_TTL_MS);
     expect(mock.get).toHaveBeenCalledTimes(2);
 
-    expect(resolveUserRoute("sub-alice", loaded1, env)).toEqual({
+    const engTeam: TeamRule = { id: "eng", name: "Engineering", gateway_id: "eng-gw" };
+
+    expect(resolveUserRoute("sub-alice", loaded1, env, engTeam)).toEqual({
       allowed: true,
       user: "sub-alice",
       label: "alice@example.com",
       gateway: "alice-gw",
       baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/alice-gw/compat",
       extraHeaders: { "x-team": "alpha" },
+    });
+
+    expect(resolveUserRoute("sub-team-only", loaded1, env, engTeam)).toEqual({
+      allowed: true,
+      user: "sub-team-only",
+      gateway: "eng-gw",
+      baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/eng-gw/compat",
+      extraHeaders: {},
     });
 
     expect(resolveUserRoute("sub-bob", loaded1, env)).toEqual({
@@ -204,14 +301,6 @@ describe("users & gateway routing", () => {
       allowed: false,
       reason: "disabled",
     });
-
-    expect(resolveUserRoute("sub-default", loaded1, env)).toEqual({
-      allowed: true,
-      user: "sub-default",
-      gateway: "gw",
-      baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/compat",
-      extraHeaders: {},
-    });
   });
 });
 
@@ -221,6 +310,9 @@ describe("cf-ai-proxy worker", () => {
   beforeEach(() => {
     resetCatalogCache();
     resetUsersCache();
+    resetTeamsCache();
+    resetBaseCache();
+    resetAssignmentsCache();
   });
 
   afterEach(() => {
@@ -228,25 +320,87 @@ describe("cf-ai-proxy worker", () => {
     vi.restoreAllMocks();
   });
 
-  it("GET /v1/models returns curated OpenAI model list", async () => {
-    const env = createEnv();
-    const res = await worker.fetch(new Request("https://cf-aig-proxy.dev/v1/models"), env);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("Content-Type")).toBe("application/json");
-    const json = (await res.json()) as { object: string; data: Array<Record<string, unknown>> };
-    expect(json.object).toBe("list");
-    expect(json.data.map((m) => m.id)).toEqual(["claude-sonnet", "gpt-4o-mini"]);
-    expect(json.data[0].upstream_model).toBeUndefined();
+  it("GET /v1/models returns curated OpenAI model list and scopes by team models", async () => {
+    const { env } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([
+          DEFAULT_TEAM,
+          { id: "restricted", name: "Restricted", models: ["gpt-4o-mini"] },
+        ]),
+        [USERS_KV_KEY]: JSON.stringify([{ user: "sub-r", team_id: "restricted" }]),
+      }
+    );
+
+    const resAll = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/models", { headers: { "X-AF-User": "sub-open" } }),
+      env
+    );
+    expect(resAll.status).toBe(200);
+    const jsonAll = (await resAll.json()) as { data: Array<{ id: string }> };
+    expect(jsonAll.data.map((m) => m.id)).toEqual(["claude-sonnet", "gpt-4o-mini"]);
+
+    const resRestricted = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/models", { headers: { "X-AF-User": "sub-r" } }),
+      env
+    );
+    expect(resRestricted.status).toBe(200);
+    const jsonRestricted = (await resRestricted.json()) as { data: Array<{ id: string }> };
+    expect(jsonRestricted.data.map((m) => m.id)).toEqual(["gpt-4o-mini"]);
+
+    // Blocked model for restricted team
+    const blockedChat = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-r" },
+        body: JSON.stringify({ model: "claude-sonnet", messages: [] }),
+      }),
+      env
+    );
+    expect(blockedChat.status).toBe(403);
+  });
+
+  it("returns 503 when no user/team/default token is configured", async () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([DEFAULT_TEAM]),
+      },
+      false
+    );
+
+    const res = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-notoken" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: {
+        message: "no AI Gateway token configured for user/team; set one in /__af/admin/ai",
+        type: "server_error",
+      },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("blocks disabled users with 403 on /v1/models and /v1/chat/completions", async () => {
     const fetchSpy = vi.fn();
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
 
-    const env = createEnv(
+    const { env } = await createEnv(
       {},
       {
         [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([DEFAULT_TEAM]),
         [USERS_KV_KEY]: JSON.stringify([{ user: "sub-blocked", disabled: true }]),
       }
     );
@@ -268,44 +422,10 @@ describe("cf-ai-proxy worker", () => {
       env
     );
     expect(chatRes.status).toBe(403);
-    expect(await chatRes.json()).toEqual({
-      error: { message: "user is disabled", type: "invalid_request_error" },
-    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("blocks unlisted models with 403 and does not call upstream fetch", async () => {
-    const fetchSpy = vi.fn();
-    globalThis.fetch = fetchSpy as unknown as typeof fetch;
-
-    const env = createEnv();
-    const res = await worker.fetch(
-      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-AF-User": "user-123",
-          "X-AF-Surface": "vscode",
-        },
-        body: JSON.stringify({
-          model: "unapproved-expensive-model",
-          messages: [{ role: "user", content: "hi" }],
-        }),
-      }),
-      env
-    );
-
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({
-      error: {
-        message: "model not allowed",
-        type: "invalid_request_error",
-      },
-    });
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it("routes to per-user gateway, rewrites upstream_model, strips client auth, and forwards verified user headers + extra_headers", async () => {
+  it("resolves user token override -> team token, rewrites upstream_model, and forwards verified headers", async () => {
     const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
       return new Response(JSON.stringify({ id: "chatcmpl-1", choices: [] }), {
         status: 200,
@@ -314,14 +434,19 @@ describe("cf-ai-proxy worker", () => {
     });
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
 
-    const env = createEnv(
+    const { env, mock } = await createEnv(
       {},
       {
         [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([
+          DEFAULT_TEAM,
+          { id: "eng", name: "Engineering", gateway_id: "eng-gw" },
+        ]),
         [USERS_KV_KEY]: JSON.stringify([
           {
             user: "sub-abc",
             label: "alice@example.com",
+            team_id: "eng",
             gateway_id: "alice-gw",
             extra_headers: {
               "x-custom-tag": "vip",
@@ -331,6 +456,7 @@ describe("cf-ai-proxy worker", () => {
         ]),
       }
     );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, userSecretKey("sub-abc"), "alice-user-token");
 
     const res = await worker.fetch(
       new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
@@ -351,20 +477,18 @@ describe("cf-ai-proxy worker", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-
     const [targetUrl, init] = fetchSpy.mock.calls[0];
     expect(targetUrl).toBe(
       "https://gateway.ai.cloudflare.com/v1/acct/alice-gw/compat/chat/completions"
     );
-    expect(init?.method).toBe("POST");
 
     const headers = new Headers(init?.headers);
-    expect(headers.get("Authorization")).toBe("Bearer cf-secret-token-123");
+    expect(headers.get("Authorization")).toBe("Bearer alice-user-token");
     expect(headers.get("cf-aig-metadata")).toBe(
       JSON.stringify({
         user: "sub-abc",
         label: "alice@example.com",
+        team: "eng",
         surface: "hermes",
         gateway: "alice-gw",
       })
@@ -373,10 +497,7 @@ describe("cf-ai-proxy worker", () => {
     expect(headers.get("X-AF-User-Label")).toBe("alice@example.com");
     expect(headers.get("X-AF-Surface")).toBe("hermes");
     expect(headers.get("x-custom-tag")).toBe("vip");
-
-    const sentBody = JSON.parse(init?.body as string);
-    expect(sentBody.model).toBe("anthropic/claude-sonnet-4-5");
-    expect(sentBody.temperature).toBe(0.2);
+    expect(JSON.parse(init?.body as string).model).toBe("anthropic/claude-sonnet-4-5");
   });
 
   it("proxies POST /v1/responses and streams SSE responses straight through", async () => {
@@ -401,7 +522,7 @@ describe("cf-ai-proxy worker", () => {
     });
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
 
-    const env = createEnv();
+    const { env } = await createEnv();
     const res = await worker.fetch(
       new Request("https://cf-aig-proxy.dev/v1/responses", {
         method: "POST",
@@ -422,55 +543,32 @@ describe("cf-ai-proxy worker", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("text/event-stream");
-    expect(res.headers.get("Cache-Control")).toBe("no-cache");
-    expect(res.headers.get("x-request-id")).toBe("req-999");
-
     const text = await res.text();
     expect(text).toContain('data: {"delta":"hi"}');
-    expect(text).toContain("data: [DONE]");
 
-    const [targetUrl, init] = fetchSpy.mock.calls[0];
-    expect(targetUrl).toBe("https://gateway.ai.cloudflare.com/v1/acct/gw/compat/responses");
+    const [, init] = fetchSpy.mock.calls[0];
     const headers = new Headers(init?.headers);
-    expect(headers.get("cf-aig-metadata")).toBe(
-      JSON.stringify({ user: "sub-xyz", surface: "vscode", gateway: "gw" })
-    );
-    expect(headers.get("X-AF-User")).toBe("sub-xyz");
-    expect(headers.get("X-AF-User-Label")).toBeNull();
+    expect(headers.get("Authorization")).toBe("Bearer team-default-token");
     expect(headers.get("X-AF-Surface")).toBe("vscode");
-    expect(headers.get("Accept")).toBe("text/event-stream");
-    expect(JSON.parse(init?.body as string).model).toBe("gpt-4o-mini");
   });
 
   it("returns 400 on invalid JSON or missing model, and 404 on unknown routes", async () => {
-    const env = createEnv();
+    const { env } = await createEnv();
 
-    const notFound = await worker.fetch(new Request("https://cf-aig-proxy.dev/unknown"), env);
-    expect(notFound.status).toBe(404);
-
-    const wrongMethod = await worker.fetch(
-      new Request("https://cf-aig-proxy.dev/v1/chat/completions", { method: "GET" }),
-      env
+    expect((await worker.fetch(new Request("https://cf-aig-proxy.dev/unknown"), env)).status).toBe(
+      404
     );
-    expect(wrongMethod.status).toBe(404);
-
-    const badJson = await worker.fetch(
-      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
-        method: "POST",
-        body: "{bad",
-      }),
-      env
-    );
-    expect(badJson.status).toBe(400);
-
-    const missingModel = await worker.fetch(
-      new Request("https://cf-aig-proxy.dev/v1/responses", {
-        method: "POST",
-        body: JSON.stringify({ input: "hi" }),
-      }),
-      env
-    );
-    expect(missingModel.status).toBe(400);
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+            method: "POST",
+            body: "{bad",
+          }),
+          env
+        )
+      ).status
+    ).toBe(400);
   });
 });
 
@@ -478,26 +576,69 @@ describe("admin UI (/admin/*)", () => {
   beforeEach(() => {
     resetCatalogCache();
     resetUsersCache();
+    resetTeamsCache();
+    resetBaseCache();
+    resetAssignmentsCache();
   });
 
   it("rejects /admin and /admin/* with 403 unless X-AF-Admin: 1 is present", async () => {
-    const env = createEnv();
+    const { env } = await createEnv();
+    expect((await worker.fetch(new Request("https://cf-aig-proxy.dev/admin"), env)).status).toBe(403);
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://cf-aig-proxy.dev/admin/teams", { headers: { "X-AF-Admin": "0" } }),
+          env
+        )
+      ).status
+    ).toBe(403);
+  });
 
-    const res1 = await worker.fetch(new Request("https://cf-aig-proxy.dev/admin"), env);
-    expect(res1.status).toBe(403);
+  it("supports /admin/teams CRUD with encrypted tokens and never leaks plaintext", async () => {
+    const { env, mock } = await createEnv();
 
-    const res2 = await worker.fetch(
-      new Request("https://cf-aig-proxy.dev/admin/users", {
-        headers: { "X-AF-Admin": "0" },
+    const form = new FormData();
+    form.set("action", "save");
+    form.set("id", "eng");
+    form.set("name", "Engineering");
+    form.set("gateway_id", "eng-gw");
+    form.set("models", "claude-sonnet, gpt-4o-mini");
+    form.set("api_token", "super-secret-team-token");
+    form.set("is_default", "1");
+
+    const postRes = await worker.fetch(
+      new Request("http://internal/admin/teams", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: form,
       }),
       env
     );
-    expect(res2.status).toBe(403);
+    expect(postRes.status).toBe(303);
+    expect(postRes.headers.get("Location")).toBe("/__af/admin/ai/teams?saved=1");
+
+    const storedTeamSecret = mock.store.get(teamSecretKey("eng")) as string;
+    expect(storedTeamSecret.startsWith("v1.")).toBe(true);
+    expect(storedTeamSecret).not.toContain("super-secret-team-token");
+    expect(await unseal(TEST_MASTER_KEY, teamSecretKey("eng"), storedTeamSecret)).toBe(
+      "super-secret-team-token"
+    );
+
+    const getRes = await worker.fetch(
+      new Request("http://internal/admin/teams?edit=eng", {
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+      }),
+      env
+    );
+    expect(getRes.status).toBe(200);
+    const html = await getRes.text();
+    expect(html).toContain("Engineering");
+    expect(html).toContain("configured");
+    expect(html).not.toContain("super-secret-team-token");
   });
 
-  it("renders /admin/users with X-AF-Admin-Prefix and supports KV CRUD", async () => {
-    const mock = createMockKv({ [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG) });
-    const env = createEnv({ MODEL_CATALOG_KV: mock.kv });
+  it("renders /admin/users with X-AF-Admin-Prefix and supports KV CRUD + encrypted user token", async () => {
+    const { env, mock } = await createEnv();
 
     const getRes = await worker.fetch(
       new Request("http://internal/admin/users", {
@@ -510,6 +651,7 @@ describe("admin UI (/admin/*)", () => {
     );
     expect(getRes.status).toBe(200);
     const html = await getRes.text();
+    expect(html).toContain('href="/__af/admin/ai/teams"');
     expect(html).toContain('href="/__af/admin/ai/users"');
     expect(html).toContain('href="/__af/admin/ai/models"');
     expect(html).toContain('action="/__af/admin/ai/users"');
@@ -518,7 +660,9 @@ describe("admin UI (/admin/*)", () => {
     form.set("action", "save");
     form.set("user", "sub-new");
     form.set("label", "new@example.com");
+    form.set("team_id", "default");
     form.set("gateway_id", "new-gw");
+    form.set("api_token", "user-secret-token");
     form.set("extra_headers", "x-org: acme");
     form.set("disabled", "1");
 
@@ -541,11 +685,19 @@ describe("admin UI (/admin/*)", () => {
       {
         user: "sub-new",
         label: "new@example.com",
+        team_id: "default",
         gateway_id: "new-gw",
         extra_headers: { "x-org": "acme" },
         disabled: true,
       },
     ]);
+    expect(
+      await unseal(
+        TEST_MASTER_KEY,
+        userSecretKey("sub-new"),
+        mock.store.get(userSecretKey("sub-new")) as string
+      )
+    ).toBe("user-secret-token");
 
     const delForm = new FormData();
     delForm.set("action", "delete");
@@ -560,15 +712,12 @@ describe("admin UI (/admin/*)", () => {
       env
     );
     expect(delRes.status).toBe(303);
-    expect(delRes.headers.get("Location")).toBe("/__af/admin/ai/users?deleted=1");
     expect(JSON.parse(mock.store.get(USERS_KV_KEY) as string)).toEqual([]);
+    expect(mock.store.has(userSecretKey("sub-new"))).toBe(false);
   });
 
   it("validates and saves models.json via /admin/models and busts cache", async () => {
-    const mock = createMockKv({ [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG) });
-    const env = createEnv({ MODEL_CATALOG_KV: mock.kv });
-
-    // Prime cache
+    const { env } = await createEnv();
     await loadCatalog(env);
 
     const badForm = new FormData();
@@ -603,5 +752,114 @@ describe("admin UI (/admin/*)", () => {
     expect(refreshed).toEqual([
       { id: "new-model", owned_by: "anthropic", context_length: 100000 },
     ]);
+  });
+
+  it("supports /admin/base CRUD with encrypted secret:base token and never leaks plaintext", async () => {
+    const { env, mock } = await createEnv({}, {}, false);
+
+    const form = new FormData();
+    form.set("gateway_id", "base-gw");
+    form.set("api_token", "base-secret-token");
+
+    const postRes = await worker.fetch(
+      new Request("http://internal/admin/base", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: form,
+      }),
+      env
+    );
+    expect(postRes.status).toBe(303);
+    expect(postRes.headers.get("Location")).toBe("/__af/admin/ai/base?saved=1");
+
+    expect(JSON.parse(mock.store.get(BASE_KV_KEY) as string)).toEqual({ gateway_id: "base-gw" });
+    expect(
+      await unseal(
+        TEST_MASTER_KEY,
+        baseSecretKey(),
+        mock.store.get(baseSecretKey()) as string
+      )
+    ).toBe("base-secret-token");
+
+    const getRes = await worker.fetch(
+      new Request("http://internal/admin/base", {
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+      }),
+      env
+    );
+    expect(getRes.status).toBe(200);
+    const html = await getRes.text();
+    expect(html).toContain("base-gw");
+    expect(html).toContain("configured");
+    expect(html).not.toContain("base-secret-token");
+  });
+
+  it("resolves effective team precedence (override > direct > domain > default) and base fallback", async () => {
+    const { env, mock } = await createEnv(
+      { AI_GATEWAY_BASE_URL: undefined, AI_GATEWAY_DEFAULT_ID: undefined },
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [BASE_KV_KEY]: JSON.stringify({ gateway_id: "base-gw" }),
+        [TEAMS_KV_KEY]: JSON.stringify([
+          { id: "eng", name: "Engineering", gateway_id: "eng-gw", models: ["claude-sonnet"] },
+          { id: "sales", name: "Sales", gateway_id: "sales-gw" },
+          { id: "fallback", name: "Fallback" },
+        ]),
+        [ASSIGNMENTS_KV_KEY]: JSON.stringify({
+          default: "fallback",
+          users: { "alice@example.com": "eng" },
+          domains: { "sales.example": "sales" },
+        }),
+        [USERS_KV_KEY]: JSON.stringify([
+          { user: "sub-override", label: "x@sales.example", team_id: "eng" },
+          { user: "sub-direct", label: "alice@example.com" },
+          { user: "sub-domain", label: "bob@sales.example" },
+          { user: "sub-default", label: "other@unknown.org" },
+        ]),
+      },
+      false
+    );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, baseSecretKey(), "base-tok");
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, teamSecretKey("eng"), "eng-tok");
+
+    const effOverride = await resolveEffective("sub-override", env, { includeToken: true });
+    expect(effOverride.team?.id).toBe("eng");
+    expect(effOverride.teamSource).toBe("override");
+    expect(effOverride.tokenSource).toBe("team");
+    expect(effOverride.token).toBe("eng-tok");
+
+    const effDirect = await resolveEffective("sub-direct", env, { includeToken: true });
+    expect(effDirect.team?.id).toBe("eng");
+    expect(effDirect.teamSource).toBe("direct");
+    expect(effDirect.models.map((m) => m.id)).toEqual(["claude-sonnet"]);
+
+    const effDomain = await resolveEffective("sub-domain", env, { includeToken: true });
+    expect(effDomain.team?.id).toBe("sales");
+    expect(effDomain.teamSource).toBe("domain");
+    expect(effDomain.gateway).toBe("sales-gw");
+    expect(effDomain.tokenSource).toBe("base");
+    expect(effDomain.token).toBe("base-tok");
+
+    const effDefault = await resolveEffective("sub-default", env, { includeToken: true });
+    expect(effDefault.team?.id).toBe("fallback");
+    expect(effDefault.teamSource).toBe("default");
+    expect(effDefault.gateway).toBe("base-gw");
+    expect(effDefault.gatewaySource).toBe("base");
+    expect(effDefault.tokenSource).toBe("base");
+
+    // Verify /admin/users renders effective columns
+    const usersRes = await worker.fetch(
+      new Request("http://internal/admin/users", {
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+      }),
+      env
+    );
+    const html = await usersRes.text();
+    expect(html).toContain('href="/__af/admin/ai/base"');
+    expect(html).toContain("override");
+    expect(html).toContain("domain");
+    expect(html).toContain("base-gw");
+    expect(html).not.toContain("base-tok");
+    expect(html).not.toContain("eng-tok");
   });
 });

@@ -1,6 +1,9 @@
+import type { TeamRule } from "./teams";
+
 export interface UserGatewayRule {
   user: string;
   label?: string;
+  team_id?: string;
   gateway_id?: string;
   gateway_base_url?: string;
   extra_headers?: Record<string, string>;
@@ -83,6 +86,9 @@ export function parseUsersJson(raw: string): UserGatewayRule[] {
     if (typeof entry.label === "string" && entry.label.trim()) {
       rule.label = entry.label.trim();
     }
+    if (typeof entry.team_id === "string" && entry.team_id.trim()) {
+      rule.team_id = entry.team_id.trim();
+    }
     if (typeof entry.gateway_id === "string" && entry.gateway_id.trim()) {
       rule.gateway_id = entry.gateway_id.trim();
     }
@@ -159,7 +165,8 @@ function buildGatewayUrl(accountId: string, gatewayId: string): string {
 export function resolveUserRoute(
   user: string,
   rules: UserGatewayRule[],
-  env: UsersEnv
+  env: UsersEnv,
+  team: TeamRule | null = null
 ): ResolvedUserRoute {
   const rule = rules.find((r) => r.user === user);
   if (rule?.disabled) {
@@ -178,6 +185,12 @@ export function resolveUserRoute(
     gateway = rule.gateway_id?.trim() || "custom";
   } else if (rule?.gateway_id && accountId) {
     gateway = rule.gateway_id.trim();
+    baseUrl = buildGatewayUrl(accountId, gateway);
+  } else if (team?.gateway_base_url) {
+    baseUrl = team.gateway_base_url.trim().replace(/\/+$/, "");
+    gateway = team.gateway_id?.trim() || team.id;
+  } else if (team?.gateway_id && accountId) {
+    gateway = team.gateway_id.trim();
     baseUrl = buildGatewayUrl(accountId, gateway);
   } else if (defaultBaseUrl) {
     baseUrl = defaultBaseUrl;

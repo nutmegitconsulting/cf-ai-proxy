@@ -1,10 +1,8 @@
-import { handleAdmin } from "./admin";
-import { CatalogEnv, formatModelsResponse, loadCatalog } from "./catalog";
-import { loadUserRules, ResolvedUserRoute, resolveUserRoute, UsersEnv } from "./users";
+import { AdminEnv, handleAdmin } from "./admin";
+import { formatModelsResponse } from "./catalog";
+import { EffectiveAiConfig, EffectiveEnv, resolveEffective } from "./effective";
 
-export interface Env extends CatalogEnv, UsersEnv {
-  CLOUDFLARE_AI_API_TOKEN: string;
-}
+export interface Env extends EffectiveEnv, AdminEnv {}
 
 export type ProxySurface = "hermes" | "vscode" | "unknown";
 
@@ -40,31 +38,32 @@ function readUser(request: Request): string {
 
 function buildUpstreamHeaders(
   request: Request,
-  env: Env,
-  surface: ProxySurface,
-  route: Extract<ResolvedUserRoute, { allowed: true }>
+  effective: EffectiveAiConfig,
+  token: string,
+  surface: ProxySurface
 ): Headers {
   const headers = new Headers();
 
   // Apply per-user extra_headers first so verified identity/auth headers cannot be overwritten.
-  for (const [key, val] of Object.entries(route.extraHeaders)) {
+  for (const [key, val] of Object.entries(effective.extraHeaders)) {
     headers.set(key, val);
   }
 
   headers.set("Content-Type", "application/json");
-  headers.set("Authorization", `Bearer ${env.CLOUDFLARE_AI_API_TOKEN}`);
+  headers.set("Authorization", `Bearer ${token}`);
   headers.set(
     "cf-aig-metadata",
     JSON.stringify({
-      user: route.user,
-      ...(route.label ? { label: route.label } : {}),
+      user: effective.user,
+      ...(effective.label ? { label: effective.label } : {}),
+      ...(effective.team ? { team: effective.team.id } : {}),
       surface,
-      gateway: route.gateway,
+      gateway: effective.gateway,
     })
   );
-  headers.set("X-AF-User", route.user);
-  if (route.label) {
-    headers.set("X-AF-User-Label", route.label);
+  headers.set("X-AF-User", effective.user);
+  if (effective.label) {
+    headers.set("X-AF-User-Label", effective.label);
   } else {
     headers.delete("X-AF-User-Label");
   }
@@ -104,12 +103,11 @@ async function handleProxyCompletion(
   surface: ProxySurface,
   upstreamSuffix: "/chat/completions" | "/responses"
 ): Promise<Response> {
-  const rules = await loadUserRules(env);
-  const route = resolveUserRoute(user, rules, env);
-  if (!route.allowed) {
-    if (route.reason === "disabled") {
-      return openAiError(403, "user is disabled");
-    }
+  const effective = await resolveEffective(user, env, { includeToken: true });
+  if (effective.disabled) {
+    return openAiError(403, "user is disabled");
+  }
+  if (!effective.baseUrl) {
     return openAiError(500, "AI gateway is not configured", "server_error");
   }
 
@@ -130,15 +128,17 @@ async function handleProxyCompletion(
     return openAiError(400, "model is required");
   }
 
-  const catalog = await loadCatalog(env);
-  const curated = catalog.find((m) => m.id === requestedModel);
+  const curated = effective.models.find((m) => m.id === requestedModel);
   if (!curated) {
     return openAiError(403, "model not allowed");
   }
 
-  const token = env.CLOUDFLARE_AI_API_TOKEN?.trim();
-  if (!token) {
-    return openAiError(500, "AI gateway is not configured", "server_error");
+  if (!effective.token) {
+    return openAiError(
+      503,
+      "no AI Gateway token configured for user/team; set one in /__af/admin/ai",
+      "server_error"
+    );
   }
 
   const outgoingPayload: Record<string, unknown> = {
@@ -146,9 +146,9 @@ async function handleProxyCompletion(
     model: curated.upstream_model ?? curated.id,
   };
 
-  const upstream = await fetch(`${route.baseUrl}${upstreamSuffix}`, {
+  const upstream = await fetch(`${effective.baseUrl}${upstreamSuffix}`, {
     method: "POST",
-    headers: buildUpstreamHeaders(request, env, surface, route),
+    headers: buildUpstreamHeaders(request, effective, effective.token, surface),
     body: JSON.stringify(outgoingPayload),
   });
 
@@ -171,15 +171,12 @@ export default {
     }
 
     if (request.method === "GET" && pathname === "/v1/models") {
-      const user = readUser(request);
-      const rules = await loadUserRules(env);
-      const route = resolveUserRoute(user, rules, env);
-      if (!route.allowed && route.reason === "disabled") {
+      const effective = await resolveEffective(readUser(request), env, { includeToken: false });
+      if (effective.disabled) {
         return openAiError(403, "user is disabled");
       }
 
-      const catalog = await loadCatalog(env);
-      return new Response(JSON.stringify(formatModelsResponse(catalog)), {
+      return new Response(JSON.stringify(formatModelsResponse(effective.models)), {
         status: 200,
         headers: {
           "Content-Type": "application/json",
