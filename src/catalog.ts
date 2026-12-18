@@ -12,6 +12,7 @@ export interface CatalogEnv {
 
 export interface OpenAIModelObject {
   id: string;
+  name: string;
   object: "model";
   owned_by: string;
   context_length?: number;
@@ -135,6 +136,16 @@ export async function loadCatalog(
   return models;
 }
 
+export function findCuratedModel(
+  models: CuratedModel[],
+  requested: string
+): CuratedModel | undefined {
+  return (
+    models.find((m) => m.id === requested) ??
+    models.find((m) => m.upstream_model === requested)
+  );
+}
+
 /**
  * Formats the curated catalog as an OpenAI GET /v1/models response without
  * exposing internal upstream_model aliases.
@@ -145,6 +156,7 @@ export function formatModelsResponse(models: CuratedModel[]): OpenAIModelsListRe
     data: models.map((m) => {
       const item: OpenAIModelObject = {
         id: m.id,
+        name: m.id,
         object: "model",
         owned_by: m.owned_by,
       };

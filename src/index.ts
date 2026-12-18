@@ -1,5 +1,5 @@
 import { AdminEnv, handleAdmin } from "./admin";
-import { formatModelsResponse } from "./catalog";
+import { findCuratedModel, formatModelsResponse } from "./catalog";
 import { EffectiveAiConfig, EffectiveEnv, resolveEffective } from "./effective";
 
 export interface Env extends EffectiveEnv, AdminEnv {}
@@ -135,7 +135,7 @@ async function handleProxyCompletion(
     return openAiError(400, "model is required");
   }
 
-  const curated = effective.models.find((m) => m.id === requestedModel);
+  const curated = findCuratedModel(effective.models, requestedModel);
   if (!curated) {
     return openAiError(403, "model not allowed");
   }

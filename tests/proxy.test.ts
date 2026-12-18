@@ -202,13 +202,19 @@ describe("catalog", () => {
     expect(await loadCatalog(env3)).toEqual([{ id: "fb", owned_by: "fallback" }]);
   });
 
-  it("formats /v1/models without leaking upstream_model", () => {
+  it("formats /v1/models with name: m.id and without leaking upstream_model", () => {
     const formatted = formatModelsResponse(SAMPLE_CATALOG);
     expect(formatted).toEqual({
       object: "list",
       data: [
-        { id: "claude-sonnet", object: "model", owned_by: "anthropic", context_length: 200000 },
-        { id: "gpt-4o-mini", object: "model", owned_by: "openai" },
+        {
+          id: "claude-sonnet",
+          name: "claude-sonnet",
+          object: "model",
+          owned_by: "anthropic",
+          context_length: 200000,
+        },
+        { id: "gpt-4o-mini", name: "gpt-4o-mini", object: "model", owned_by: "openai" },
       ],
     });
     expect(JSON.stringify(formatted)).not.toContain("anthropic/claude-sonnet-4-5");
@@ -546,6 +552,57 @@ describe("cf-ai-proxy worker", () => {
     expect(JSON.stringify(warnSpy.mock.calls[0])).not.toContain("base-secret-token");
   });
 
+  it("matches POST /v1/chat/completions by display id or raw upstream_model", async () => {
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      return new Response(JSON.stringify({ id: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify([
+          {
+            id: "..$ CF Gemma 4 26b (256k)",
+            owned_by: "cloudflare",
+            upstream_model: "@cf/google/gemma-4-26b-a4b-it",
+            context_length: 256000,
+          },
+        ]),
+        [TEAMS_KV_KEY]: JSON.stringify([DEFAULT_TEAM]),
+      }
+    );
+
+    const byDisplay = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "u1" },
+        body: JSON.stringify({ model: "..$ CF Gemma 4 26b (256k)", messages: [] }),
+      }),
+      env
+    );
+    expect(byDisplay.status).toBe(200);
+    expect(JSON.parse(fetchSpy.mock.calls[0][1]?.body as string).model).toBe(
+      "@cf/google/gemma-4-26b-a4b-it"
+    );
+
+    const byRaw = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "u1" },
+        body: JSON.stringify({ model: "@cf/google/gemma-4-26b-a4b-it", messages: [] }),
+      }),
+      env
+    );
+    expect(byRaw.status).toBe(200);
+    expect(JSON.parse(fetchSpy.mock.calls[1][1]?.body as string).model).toBe(
+      "@cf/google/gemma-4-26b-a4b-it"
+    );
+  });
+
   it("proxies POST /v1/responses and streams SSE responses straight through", async () => {
     const encoder = new TextEncoder();
     const sseStream = new ReadableStream({
@@ -798,6 +855,91 @@ describe("admin UI (/admin/*)", () => {
     expect(refreshed).toEqual([
       { id: "new-model", owned_by: "anthropic", context_length: 100000 },
     ]);
+  });
+
+  it("supports structured /admin/models add, edit, reorder, and delete", async () => {
+    const { env } = await createEnv({}, { [CATALOG_KV_KEY]: "[]" });
+
+    // Add 2 models via structured form
+    const add1 = new FormData();
+    add1.set("action", "save_model");
+    add1.set("id", "..$ Model A");
+    add1.set("upstream_model", "@cf/a");
+    add1.set("owned_by", "cloudflare");
+    add1.set("context_length", "128000");
+    await worker.fetch(
+      new Request("http://internal/admin/models", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: add1,
+      }),
+      env
+    );
+
+    const add2 = new FormData();
+    add2.set("action", "save_model");
+    add2.set("id", "..$ Model B");
+    add2.set("upstream_model", "@cf/b");
+    add2.set("owned_by", "cloudflare");
+    await worker.fetch(
+      new Request("http://internal/admin/models", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: add2,
+      }),
+      env
+    );
+
+    expect((await loadCatalog(env)).map((m) => m.id)).toEqual(["..$ Model A", "..$ Model B"]);
+
+    // Move Model B up
+    const moveUp = new FormData();
+    moveUp.set("action", "move_up");
+    moveUp.set("index", "1");
+    await worker.fetch(
+      new Request("http://internal/admin/models", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: moveUp,
+      }),
+      env
+    );
+    expect((await loadCatalog(env)).map((m) => m.id)).toEqual(["..$ Model B", "..$ Model A"]);
+
+    // Edit index 0
+    const edit0 = new FormData();
+    edit0.set("action", "save_model");
+    edit0.set("index", "0");
+    edit0.set("id", "..$ Model B Renamed");
+    edit0.set("upstream_model", "@cf/b2");
+    edit0.set("owned_by", "cloudflare");
+    await worker.fetch(
+      new Request("http://internal/admin/models", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: edit0,
+      }),
+      env
+    );
+    expect((await loadCatalog(env))[0]).toEqual({
+      id: "..$ Model B Renamed",
+      owned_by: "cloudflare",
+      upstream_model: "@cf/b2",
+    });
+
+    // Delete index 1
+    const del1 = new FormData();
+    del1.set("action", "delete");
+    del1.set("index", "1");
+    await worker.fetch(
+      new Request("http://internal/admin/models", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": "/__af/admin/ai" },
+        body: del1,
+      }),
+      env
+    );
+    expect((await loadCatalog(env)).map((m) => m.id)).toEqual(["..$ Model B Renamed"]);
   });
 
   it("supports /admin/base CRUD with encrypted secret:base token and never leaks plaintext", async () => {

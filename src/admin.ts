@@ -1,5 +1,6 @@
 import {
   CATALOG_KV_KEY,
+  CuratedModel,
   loadCatalog,
   parseCatalogJson,
   resetCatalogCache,
@@ -650,43 +651,98 @@ async function renderModelsPage(request: Request, env: AdminEnv, prefix: string)
       rawJson = fromKv;
     }
   }
+  const models = await loadCatalog(env);
   if (!rawJson) {
-    const catalog = await loadCatalog(env);
-    rawJson = JSON.stringify(catalog, null, 2);
+    rawJson = JSON.stringify(models, null, 2);
   }
 
-  const models = await loadCatalog(env);
+  const editParam = url.searchParams.get("edit");
+  const editIndex =
+    editParam !== null && /^\d+$/.test(editParam) ? Number.parseInt(editParam, 10) : -1;
+  const editing = editIndex >= 0 && editIndex < models.length ? models[editIndex] : undefined;
+
   const rows =
     models.length === 0
-      ? `<tr><td colspan="4" class="muted">Catalog is empty.</td></tr>`
+      ? `<tr><td colspan="5" class="muted">Catalog is empty.</td></tr>`
       : models
           .map(
-            (m) => `<tr>
+            (m, i) => `<tr>
               <td><code>${escapeHtml(m.id)}</code></td>
-              <td>${escapeHtml(m.owned_by)}</td>
               <td>${m.upstream_model ? `<code>${escapeHtml(m.upstream_model)}</code>` : '<span class="muted">—</span>'}</td>
+              <td>${escapeHtml(m.owned_by)}</td>
               <td>${m.context_length !== undefined ? String(m.context_length) : '<span class="muted">—</span>'}</td>
+              <td>
+                <a href="${escapeHtml(`${prefix}/models?edit=${i}`)}">Edit</a>
+                <form class="inline" method="post" action="${escapeHtml(`${prefix}/models`)}">
+                  <input type="hidden" name="action" value="move_up">
+                  <input type="hidden" name="index" value="${i}">
+                  <button type="submit" class="secondary"${i === 0 ? " disabled" : ""}>Up</button>
+                </form>
+                <form class="inline" method="post" action="${escapeHtml(`${prefix}/models`)}">
+                  <input type="hidden" name="action" value="move_down">
+                  <input type="hidden" name="index" value="${i}">
+                  <button type="submit" class="secondary"${i === models.length - 1 ? " disabled" : ""}>Down</button>
+                </form>
+                <form class="inline" method="post" action="${escapeHtml(`${prefix}/models`)}">
+                  <input type="hidden" name="action" value="delete">
+                  <input type="hidden" name="index" value="${i}">
+                  <button type="submit" class="danger">Delete</button>
+                </form>
+              </td>
             </tr>`
           )
           .join("");
 
   const body = `
     ${saved ? '<div class="banner ok">Model catalog saved and cache cleared.</div>' : ""}
-    <p class="muted">Curated model allowlist stored at <code>${escapeHtml(CATALOG_KV_KEY)}</code> in KV.</p>
+    <p class="muted">Curated model allowlist stored at <code>${escapeHtml(CATALOG_KV_KEY)}</code> in KV. Order here controls picker order.</p>
     <div class="scroll">
       <table>
-        <thead><tr><th>Model ID</th><th>Owned By</th><th>Upstream Alias</th><th>Context Length</th></tr></thead>
+        <thead><tr><th>Display Name (<code>id</code>)</th><th>Upstream Model</th><th>Owned By</th><th>Context Length</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
-    <h2>Edit <code>models.json</code></h2>
+    <h2>${editing ? `Edit Model #${editIndex + 1}` : "Add Model"}</h2>
     <form method="post" action="${escapeHtml(`${prefix}/models`)}">
-      <label for="catalog_json">JSON Array of <code>{ id, owned_by, upstream_model?, context_length? }</code></label>
-      <textarea id="catalog_json" name="catalog_json" rows="14">${escapeHtml(rawJson)}</textarea>
-      <div><button type="submit">Validate &amp; Save Catalog</button></div>
-    </form>`;
+      <input type="hidden" name="action" value="save_model">
+      ${editing ? `<input type="hidden" name="index" value="${editIndex}">` : ""}
+      <label for="model_id">Display Name (<code>id</code>, e.g. <code>..$ CF Gemma 4 26b (256k)</code>)</label>
+      <input id="model_id" name="id" type="text" required value="${escapeHtml(editing?.id ?? "")}">
+
+      <label for="upstream_model">Upstream Model ID (optional, e.g. <code>@cf/google/gemma-4-26b-a4b-it</code>)</label>
+      <input id="upstream_model" name="upstream_model" type="text" value="${escapeHtml(editing?.upstream_model ?? "")}">
+
+      <label for="owned_by">Owned By</label>
+      <input id="owned_by" name="owned_by" type="text" required value="${escapeHtml(editing?.owned_by ?? "cloudflare")}">
+
+      <label for="context_length">Context Length (optional)</label>
+      <input id="context_length" name="context_length" type="text" inputmode="numeric" value="${editing?.context_length !== undefined ? String(editing.context_length) : ""}">
+
+      <div>
+        <button type="submit">${editing ? "Update Model" : "Add Model"}</button>
+        ${editing ? ` <a href="${escapeHtml(`${prefix}/models`)}" style="margin-left:.6rem">Cancel</a>` : ""}
+      </div>
+    </form>
+
+    <details style="margin-top:1.75rem">
+      <summary style="cursor:pointer;color:var(--link)">Raw JSON Editor (bulk edit <code>models.json</code>)</summary>
+      <form method="post" action="${escapeHtml(`${prefix}/models`)}" style="margin-top:.75rem">
+        <input type="hidden" name="action" value="save_raw">
+        <label for="catalog_json">JSON Array of <code>{ id, owned_by, upstream_model?, context_length? }</code></label>
+        <textarea id="catalog_json" name="catalog_json" rows="14">${escapeHtml(rawJson)}</textarea>
+        <div><button type="submit">Validate &amp; Save Raw JSON</button></div>
+      </form>
+    </details>`;
 
   return htmlPage("AI Proxy · Model Catalog", prefix, "models", body);
+}
+
+async function saveCatalogList(env: AdminEnv, models: CuratedModel[]): Promise<void> {
+  if (!env.MODEL_CATALOG_KV) {
+    throw new Error("MODEL_CATALOG_KV binding is not configured");
+  }
+  await env.MODEL_CATALOG_KV.put(CATALOG_KV_KEY, JSON.stringify(models, null, 2));
+  resetCatalogCache();
 }
 
 async function handleModelsPost(request: Request, env: AdminEnv, prefix: string): Promise<Response> {
@@ -701,25 +757,103 @@ async function handleModelsPost(request: Request, env: AdminEnv, prefix: string)
   }
 
   const form = await request.formData();
-  const raw = String(form.get("catalog_json") ?? "");
+  const action = String(form.get("action") ?? "save_raw").trim();
 
-  let parsed;
-  try {
-    parsed = parseCatalogJson(raw);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Invalid catalog JSON";
-    return htmlPage(
-      "Invalid Catalog JSON",
-      prefix,
-      "models",
-      `<p class="warn">${escapeHtml(msg)}</p><p>Nothing was saved. <a href="${escapeHtml(`${prefix}/models`)}">Back</a></p>`,
-      400
-    );
+  if (action === "save_raw") {
+    const raw = String(form.get("catalog_json") ?? "");
+    let parsed: CuratedModel[];
+    try {
+      parsed = parseCatalogJson(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid catalog JSON";
+      return htmlPage(
+        "Invalid Catalog JSON",
+        prefix,
+        "models",
+        `<p class="warn">${escapeHtml(msg)}</p><p>Nothing was saved. <a href="${escapeHtml(`${prefix}/models`)}">Back</a></p>`,
+        400
+      );
+    }
+    await saveCatalogList(env, parsed);
+    return redirect(`${prefix}/models?saved=1`);
   }
 
-  await env.MODEL_CATALOG_KV.put(CATALOG_KV_KEY, JSON.stringify(parsed, null, 2));
-  resetCatalogCache();
-  return redirect(`${prefix}/models?saved=1`);
+  const models = [...(await loadCatalog(env))];
+  const rawIndex = form.get("index");
+  const index = rawIndex !== null && /^\d+$/.test(String(rawIndex)) ? Number.parseInt(String(rawIndex), 10) : -1;
+
+  if (action === "move_up" && index > 0 && index < models.length) {
+    [models[index - 1], models[index]] = [models[index], models[index - 1]];
+    await saveCatalogList(env, models);
+    return redirect(`${prefix}/models?saved=1`);
+  }
+
+  if (action === "move_down" && index >= 0 && index < models.length - 1) {
+    [models[index], models[index + 1]] = [models[index + 1], models[index]];
+    await saveCatalogList(env, models);
+    return redirect(`${prefix}/models?saved=1`);
+  }
+
+  if (action === "delete" && index >= 0 && index < models.length) {
+    models.splice(index, 1);
+    await saveCatalogList(env, models);
+    return redirect(`${prefix}/models?saved=1`);
+  }
+
+  if (action === "save_model") {
+    const id = String(form.get("id") ?? "").trim();
+    const ownedBy = String(form.get("owned_by") ?? "").trim() || "cloudflare";
+    const upstreamModel = String(form.get("upstream_model") ?? "").trim();
+    const rawCtx = String(form.get("context_length") ?? "").trim();
+
+    if (!id) {
+      return htmlPage(
+        "Invalid Model",
+        prefix,
+        "models",
+        `<p class="warn">Display Name (id) is required.</p><p><a href="${escapeHtml(`${prefix}/models`)}">Back</a></p>`,
+        400
+      );
+    }
+
+    let contextLength: number | undefined;
+    if (rawCtx) {
+      const n = Number(rawCtx);
+      if (!Number.isFinite(n) || n <= 0) {
+        return htmlPage(
+          "Invalid Context Length",
+          prefix,
+          "models",
+          `<p class="warn">Context Length must be a positive number.</p><p><a href="${escapeHtml(`${prefix}/models`)}">Back</a></p>`,
+          400
+        );
+      }
+      contextLength = Math.floor(n);
+    }
+
+    const entry: CuratedModel = {
+      id,
+      owned_by: ownedBy,
+      ...(upstreamModel ? { upstream_model: upstreamModel } : {}),
+      ...(contextLength !== undefined ? { context_length: contextLength } : {}),
+    };
+
+    if (index >= 0 && index < models.length) {
+      models[index] = entry;
+    } else {
+      const existingIdx = models.findIndex((m) => m.id === id);
+      if (existingIdx >= 0) {
+        models[existingIdx] = entry;
+      } else {
+        models.push(entry);
+      }
+    }
+
+    await saveCatalogList(env, models);
+    return redirect(`${prefix}/models?saved=1`);
+  }
+
+  return redirect(`${prefix}/models`);
 }
 
 export async function handleAdmin(request: Request, env: AdminEnv): Promise<Response> {
