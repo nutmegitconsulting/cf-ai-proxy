@@ -496,8 +496,54 @@ describe("cf-ai-proxy worker", () => {
     expect(headers.get("X-AF-User")).toBe("sub-abc");
     expect(headers.get("X-AF-User-Label")).toBe("alice@example.com");
     expect(headers.get("X-AF-Surface")).toBe("hermes");
+    expect(headers.get("cf-aig-gateway-id")).toBe("alice-gw");
     expect(headers.get("x-custom-tag")).toBe("vip");
     expect(JSON.parse(init?.body as string).model).toBe("anthropic/claude-sonnet-4-5");
+  });
+
+  it("sends cf-aig-gateway-id when gateway_id is configured alongside gateway_base_url", async () => {
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      return new Response(JSON.stringify({ error: { message: "bad gateway" } }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const { env, mock } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [BASE_KV_KEY]: JSON.stringify({
+          gateway_id: "my-cf-gateway",
+          gateway_base_url: "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1",
+        }),
+      },
+      false
+    );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, baseSecretKey(), "base-secret-token");
+
+    const res = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AF-User": "sub-base",
+          "X-AF-Surface": "vscode",
+        },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+
+    expect(res.status).toBe(502);
+    const [targetUrl, init] = fetchSpy.mock.calls[0];
+    expect(targetUrl).toBe("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("cf-aig-gateway-id")).toBe("my-cf-gateway");
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warnSpy.mock.calls[0])).not.toContain("base-secret-token");
   });
 
   it("proxies POST /v1/responses and streams SSE responses straight through", async () => {

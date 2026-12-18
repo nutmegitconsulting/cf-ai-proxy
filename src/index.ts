@@ -68,6 +68,13 @@ function buildUpstreamHeaders(
     headers.delete("X-AF-User-Label");
   }
   headers.set("X-AF-Surface", surface);
+  if (
+    effective.gateway &&
+    effective.gateway !== "base" &&
+    effective.gateway !== "default"
+  ) {
+    headers.set("cf-aig-gateway-id", effective.gateway);
+  }
 
   const accept = request.headers.get("Accept");
   if (accept) {
@@ -151,6 +158,19 @@ async function handleProxyCompletion(
     headers: buildUpstreamHeaders(request, effective, effective.token, surface),
     body: JSON.stringify(outgoingPayload),
   });
+
+  if (!upstream.ok) {
+    console.warn(
+      "upstream AI Gateway error",
+      JSON.stringify({
+        status: upstream.status,
+        url: `${effective.baseUrl}${upstreamSuffix}`,
+        gateway: effective.gateway,
+        model: outgoingPayload.model,
+        tokenSource: effective.tokenSource,
+      })
+    );
+  }
 
   return new Response(upstream.body, {
     status: upstream.status,
