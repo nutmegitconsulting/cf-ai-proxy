@@ -375,10 +375,15 @@ export async function resolveEffective(
     loadCatalog(env),
   ]);
 
-  const userRule = rules.find((r) => r.user === user);
+  const userRule =
+    rules.find((r) => r.user === user) ??
+    (options.label
+      ? rules.find((r) => r.user.toLowerCase() === options.label!.toLowerCase())
+      : undefined);
   const label = userRule?.label ?? options.label;
+  const emailHint = options.label && options.label.includes("@") ? options.label : label;
   const disabled = userRule?.disabled === true;
-  const { team, teamSource } = pickTeam(user, label, userRule, teams, assignments);
+  const { team, teamSource } = pickTeam(user, emailHint, userRule, teams, assignments);
   const { gateway, baseUrl, gatewaySource, customBaseUrl } = pickGateway(userRule, team, base, env);
 
   const models =
@@ -388,7 +393,7 @@ export async function resolveEffective(
 
   const { tokenSource, token } = await resolveToken(
     env,
-    user,
+    userRule?.user ?? user,
     team,
     gatewaySource,
     customBaseUrl,

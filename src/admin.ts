@@ -392,6 +392,8 @@ async function renderTeamsPage(request: Request, env: AdminEnv, prefix: string):
   const targetEdit = url.searchParams.get("edit")?.trim() ?? "";
   const editing = teams.find((t) => t.id === targetEdit);
 
+  const syncAvailable = request.headers.get("X-AF-Sync-Available")?.trim() === "1";
+
   const banner =
     url.searchParams.get("saved") === "1"
       ? "Team saved."
@@ -399,7 +401,9 @@ async function renderTeamsPage(request: Request, env: AdminEnv, prefix: string):
         ? "Team deleted."
         : url.searchParams.get("assignments_saved") === "1"
           ? "Assignments saved."
-          : "";
+          : url.searchParams.get("synced") === "1"
+            ? "Synced roles and assignments from Agent Flare."
+            : "";
 
   const tokenFlags = await Promise.all(
     teams.map((t) => hasSealedToken(env.MODEL_CATALOG_KV, teamSecretKey(t.id)))
@@ -442,6 +446,7 @@ async function renderTeamsPage(request: Request, env: AdminEnv, prefix: string):
   const body = `
     ${banner ? `<div class="banner ok">${escapeHtml(banner)}</div>` : ""}
     <p class="muted">Teams group users onto shared AI Gateways, encrypted API tokens, and optional model subsets.</p>
+    ${syncAvailable ? `<p><form class="inline" method="post" action="${escapeHtml(`${prefix}/sync-from-agent-flare`)}"><button type="submit" class="secondary">Sync Roles from Agent Flare</button></form></p>` : ""}
     <div class="scroll">
       <table>
         <thead><tr><th>Team ID</th><th>Name</th><th>Gateway</th><th>Allowed Models</th><th>Token</th><th>Actions</th></tr></thead>
@@ -891,10 +896,175 @@ async function handleModelsPost(request: Request, env: AdminEnv, prefix: string)
   return redirect(`${prefix}/models`);
 }
 
+const SYNC_ROLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+interface SyncRoleInput {
+  id: string;
+  name?: string;
+  gateway_id?: string;
+}
+
+function normalizeSyncStringMap(raw: unknown): Record<string, string> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim().toLowerCase();
+    const val = typeof v === "string" ? v.trim() : "";
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+async function handleSyncTeamsPost(request: Request, env: AdminEnv): Promise<Response> {
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+
+  if (!env.MODEL_CATALOG_KV) {
+    return jsonRes({ error: "MODEL_CATALOG_KV is not configured" }, 500);
+  }
+
+  let body: {
+    roles?: unknown;
+    assignments?: { default?: unknown; users?: unknown; domains?: unknown };
+    prune?: unknown;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonRes({ error: "invalid JSON body" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.roles)) {
+    return jsonRes({ error: "roles array is required" }, 400);
+  }
+
+  const prune = body.prune === true;
+  const incomingRoles: SyncRoleInput[] = [];
+  const incomingRoleIds = new Set<string>();
+  for (const rawRole of body.roles) {
+    if (!rawRole || typeof rawRole !== "object" || Array.isArray(rawRole)) continue;
+    const r = rawRole as Record<string, unknown>;
+    const id = typeof r.id === "string" ? r.id.trim() : "";
+    if (!id || !SYNC_ROLE_ID_RE.test(id) || incomingRoleIds.has(id)) continue;
+    incomingRoleIds.add(id);
+    const name = typeof r.name === "string" && r.name.trim() ? r.name.trim() : id;
+    const gatewayId =
+      typeof r.gateway_id === "string" && SYNC_ROLE_ID_RE.test(r.gateway_id.trim())
+        ? r.gateway_id.trim()
+        : undefined;
+    incomingRoles.push({ id, name, ...(gatewayId ? { gateway_id: gatewayId } : {}) });
+  }
+
+  const [existingTeams, existingAssignments] = await Promise.all([
+    loadTeams(env),
+    loadAssignments(env),
+  ]);
+  const existingById = new Map<string, TeamRule>(existingTeams.map((t) => [t.id, { ...t }]));
+  const manualOnlyIds = new Set<string>();
+  for (const t of existingTeams) {
+    if (!incomingRoleIds.has(t.id)) manualOnlyIds.add(t.id);
+  }
+
+  let createdTeams = 0;
+  let existingCount = 0;
+  const nextTeams: TeamRule[] = [];
+
+  for (const role of incomingRoles) {
+    const existing = existingById.get(role.id);
+    if (existing) {
+      existingCount += 1;
+      nextTeams.push({ ...existing });
+    } else {
+      createdTeams += 1;
+      nextTeams.push({
+        id: role.id,
+        name: role.name || role.id,
+        ...(role.gateway_id ? { gateway_id: role.gateway_id } : {}),
+      });
+    }
+  }
+
+  if (!prune) {
+    for (const t of existingTeams) {
+      if (manualOnlyIds.has(t.id)) {
+        nextTeams.push({ ...t });
+      }
+    }
+  }
+
+  const rawDefault =
+    typeof body.assignments?.default === "string" ? body.assignments.default.trim() : "";
+  const hasMatchingIncomingDefault =
+    Boolean(rawDefault) && nextTeams.some((t) => t.id === rawDefault);
+
+  if (hasMatchingIncomingDefault) {
+    for (const t of nextTeams) {
+      if (t.id === rawDefault) {
+        t.is_default = true;
+      } else {
+        delete t.is_default;
+      }
+    }
+  }
+
+  await saveTeams(env, nextTeams);
+
+  const incomingUsers = normalizeSyncStringMap(body.assignments?.users);
+  const incomingDomains = normalizeSyncStringMap(body.assignments?.domains);
+
+  const nextUsers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(existingAssignments.users)) {
+    if (!prune && manualOnlyIds.has(v)) {
+      nextUsers[k.toLowerCase()] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(incomingUsers)) {
+    nextUsers[k] = v;
+  }
+
+  const nextDomains: Record<string, string> = {};
+  for (const [k, v] of Object.entries(existingAssignments.domains)) {
+    if (!prune && manualOnlyIds.has(v)) {
+      nextDomains[k.toLowerCase()] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(incomingDomains)) {
+    nextDomains[k] = v;
+  }
+
+  const nextAssignments: AssignmentsConfig = {
+    users: nextUsers,
+    domains: nextDomains,
+  };
+  if (rawDefault) {
+    nextAssignments.default = rawDefault;
+  } else if (!prune && existingAssignments.default && manualOnlyIds.has(existingAssignments.default)) {
+    nextAssignments.default = existingAssignments.default;
+  }
+
+  await saveAssignments(env, nextAssignments);
+
+  return jsonRes({
+    ok: true,
+    created_teams: createdTeams,
+    existing_teams: existingCount,
+    total_teams: nextTeams.length,
+    synced_users: Object.keys(incomingUsers).length,
+    synced_domains: Object.keys(incomingDomains).length,
+    default_team: nextAssignments.default ?? null,
+  });
+}
+
 export async function handleAdmin(request: Request, env: AdminEnv): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const prefix = resolvePrefix(request);
+
+  if (request.method === "POST" && path === "/admin/sync-teams") {
+    return handleSyncTeamsPost(request, env);
+  }
 
   if (request.method === "GET" && (path === "/admin" || path === "/admin/users")) {
     return renderUsersPage(request, env, prefix);

@@ -97,6 +97,10 @@ function readUser(request: Request): string {
   return request.headers.get("X-AF-User")?.trim() || "unknown";
 }
 
+function readUserLabel(request: Request): string | undefined {
+  return request.headers.get("X-AF-User-Label")?.trim() || undefined;
+}
+
 function buildUpstreamHeaders(
   request: Request,
   effective: EffectiveAiConfig,
@@ -168,10 +172,11 @@ async function handleProxyCompletion(
   request: Request,
   env: Env,
   user: string,
+  label: string | undefined,
   surface: ProxySurface,
   upstreamSuffix: "/chat/completions" | "/responses"
 ): Promise<Response> {
-  const effective = await resolveEffective(user, env, { includeToken: true });
+  const effective = await resolveEffective(user, env, { label, includeToken: true });
   if (effective.disabled) {
     return openAiError(403, "user is disabled");
   }
@@ -251,7 +256,10 @@ export default {
     }
 
     if (request.method === "GET" && pathname === "/v1/models") {
-      const effective = await resolveEffective(readUser(request), env, { includeToken: false });
+      const effective = await resolveEffective(readUser(request), env, {
+        label: readUserLabel(request),
+        includeToken: false,
+      });
       if (effective.disabled) {
         return openAiError(403, "user is disabled");
       }
@@ -270,6 +278,7 @@ export default {
         request,
         env,
         readUser(request),
+        readUserLabel(request),
         readSurface(request),
         "/chat/completions"
       );
@@ -280,6 +289,7 @@ export default {
         request,
         env,
         readUser(request),
+        readUserLabel(request),
         readSurface(request),
         "/responses"
       );
