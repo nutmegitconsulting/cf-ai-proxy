@@ -1,0 +1,82 @@
+name: Deploy prod
+
+# Manual production deploy workflow for upstream cf-ai-proxy.
+# Runs only in nutmegitconsulting/cf-ai-proxy against the production GitHub environment.
+# No public routes or workers.dev ingress are enabled; callers reach it via Service Binding only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'nutmegitconsulting/cf-ai-proxy'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+    
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm test
+      - run: npm run check
+    
+      - name: Check required production secrets
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AI_PROXY_KV_ID: ${{ secrets.AI_PROXY_KV_ID }}
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
+        run: |
+          required=(
+            CLOUDFLARE_API_TOKEN
+            CLOUDFLARE_ACCOUNT_ID
+            AI_PROXY_KV_ID
+            MASTER_KEY
+          )
+          missing=()
+          for name in "${required[@]}"; do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing required production secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Render wrangler config
+        run: node scripts/render-wrangler.mjs --out wrangler.local.jsonc
+        env:
+          AI_PROXY_WORKER_NAME: ${{ secrets.AI_PROXY_WORKER_NAME || 'cf-ai-proxy' }}
+          AI_PROXY_KV_ID: ${{ secrets.AI_PROXY_KV_ID }}
+          AI_GATEWAY_ACCOUNT_ID: ${{ secrets.AI_GATEWAY_ACCOUNT_ID }}
+          AI_GATEWAY_DEFAULT_ID: ${{ secrets.AI_GATEWAY_DEFAULT_ID }}
+          AI_GATEWAY_BASE_URL: ${{ secrets.AI_GATEWAY_BASE_URL }}
+    
+      - name: Deploy
+        run: npx wrangler deploy -c wrangler.local.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Ensure MASTER_KEY worker secret
+        run: printf '%s' "$MASTER_KEY" | npx wrangler secret put MASTER_KEY -c wrangler.local.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
