@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.repository == 'nutmegitconsulting/dev-cf-ai-proxy'
     runs-on: ubuntu-latest
     environment: development
     steps:
