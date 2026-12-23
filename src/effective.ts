@@ -375,7 +375,11 @@ export async function resolveEffective(
     loadCatalog(env),
   ]);
 
-  const userRule = rules.find((r) => r.user === user);
+  const userRule =
+    rules.find((r) => r.user === user) ??
+    (options.label
+      ? rules.find((r) => r.user.toLowerCase() === options.label!.toLowerCase())
+      : undefined);
   const label = userRule?.label ?? options.label;
   const disabled = userRule?.disabled === true;
   const { team, teamSource } = pickTeam(user, label, userRule, teams, assignments);
@@ -388,7 +392,7 @@ export async function resolveEffective(
 
   const { tokenSource, token } = await resolveToken(
     env,
-    user,
+    userRule?.user ?? user,
     team,
     gatewaySource,
     customBaseUrl,

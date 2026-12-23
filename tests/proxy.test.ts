@@ -1446,4 +1446,200 @@ describe("security remediations", () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("uses X-AF-User-Label for email/domain team assignment and email-keyed user overrides", async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ id: "ok" }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env, mock } = await createEnv({}, {
+      [CATALOG_KV_KEY]: JSON.stringify([
+        { id: "model-a", owned_by: "openai" },
+        { id: "model-b", owned_by: "openai" },
+      ]),
+      [TEAMS_KV_KEY]: JSON.stringify([
+        { id: "eng", name: "Engineering", gateway_id: "eng-gw", models: ["model-a"] },
+        { id: "domain-team", name: "Domain Team", gateway_id: "dom-gw", models: ["model-b"] },
+      ]),
+      [ASSIGNMENTS_KV_KEY]: JSON.stringify({
+        users: { "alice@acme.test": "eng" },
+        domains: { "corp.test": "domain-team" },
+      }),
+      [USERS_KV_KEY]: JSON.stringify([
+        { user: "bob@corp.test", label: "Bob Corp", gateway_id: "bob-gw" },
+      ]),
+    });
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, userSecretKey("bob@corp.test"), "bob-token");
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, teamSecretKey("eng"), "eng-token");
+
+    const modelsRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/models", {
+        headers: { "X-AF-User": "af-sub-alice", "X-AF-User-Label": "Alice@Acme.test" },
+      }),
+      env
+    );
+    expect(modelsRes.status).toBe(200);
+    const modelsJson = (await modelsRes.json()) as { data: { id: string }[] };
+    expect(modelsJson.data.map((m) => m.id)).toEqual(["model-a"]);
+
+    const bobRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AF-User": "af-sub-bob",
+          "X-AF-User-Label": "BOB@corp.test",
+          "X-AF-Surface": "vscode",
+        },
+        body: JSON.stringify({ model: "model-b", messages: [] }),
+      }),
+      env
+    );
+    expect(bobRes.status).toBe(200);
+    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    const hdrs = init.headers as Headers;
+    expect(hdrs.get("Authorization")).toBe("Bearer bob-token");
+    expect(hdrs.get("cf-aig-gateway-id")).toBe("bob-gw");
+    expect(JSON.parse(hdrs.get("cf-aig-metadata") || "{}")).toMatchObject({
+      user: "af-sub-bob",
+      team: "domain-team",
+      surface: "vscode",
+      gateway: "bob-gw",
+    });
+  });
+
+  it("syncs roles non-destructively via POST /admin/sync-teams and toggles sync button via X-AF-Sync-Available", async () => {
+    const { env, mock } = await createEnv();
+
+    // Rejects missing X-AF-Admin
+    const unauth = await worker.fetch(
+      new Request("http://internal/admin/sync-teams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roles: [{ id: "eng" }] }),
+      }),
+      env
+    );
+    expect(unauth.status).toBe(403);
+
+    // First sync creates teams and assignments
+    const firstRes = await worker.fetch(
+      new Request("http://internal/admin/sync-teams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-Admin": "1" },
+        body: JSON.stringify({
+          roles: [
+            { id: "eng", name: "eng", gateway_id: "eng-initial" },
+            { id: "ops", name: "ops" },
+          ],
+          assignments: {
+            default: "eng",
+            users: { "Alice@Example.com": "ops" },
+            domains: { "Example.com": "eng" },
+          },
+        }),
+      }),
+      env
+    );
+    expect(firstRes.status).toBe(200);
+    expect(await firstRes.json()).toEqual({
+      ok: true,
+      created_teams: 2,
+      existing_teams: 0,
+      total_teams: 2,
+      synced_users: 1,
+      synced_domains: 1,
+      default_team: "eng",
+    });
+
+    // Customize existing team + add manual team + token + manual user assignment
+    const teams = JSON.parse(mock.store.get(TEAMS_KV_KEY) || "[]") as Array<Record<string, unknown>>;
+    const eng = teams.find((t) => t.id === "eng")!;
+    eng.name = "Custom Engineering";
+    eng.gateway_id = "eng-custom";
+    eng.gateway_base_url = "https://custom.example/v1";
+    eng.models = ["gpt-4o-mini"];
+    teams.push({ id: "manual-only", name: "Manual Only", gateway_id: "manual-gw" });
+    mock.store.set(TEAMS_KV_KEY, JSON.stringify(teams));
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, teamSecretKey("eng"), "keep-eng-secret");
+    const asgn = JSON.parse(mock.store.get(ASSIGNMENTS_KV_KEY) || "{}");
+    asgn.users["manual@example.com"] = "manual-only";
+    mock.store.set(ASSIGNMENTS_KV_KEY, JSON.stringify(asgn));
+
+    // Re-sync preserves custom fields, secrets, manual teams, and manual user assignments
+    const secondRes = await worker.fetch(
+      new Request("http://internal/admin/sync-teams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-Admin": "1" },
+        body: JSON.stringify({
+          roles: [
+            { id: "eng", name: "eng", gateway_id: "should-not-overwrite" },
+            { id: "ops", name: "ops" },
+          ],
+          assignments: {
+            default: "ops",
+            users: { "alice@example.com": "ops" },
+            domains: { "example.com": "eng" },
+          },
+        }),
+      }),
+      env
+    );
+    expect(secondRes.status).toBe(200);
+    expect(await secondRes.json()).toEqual({
+      ok: true,
+      created_teams: 0,
+      existing_teams: 2,
+      total_teams: 3,
+      synced_users: 1,
+      synced_domains: 1,
+      default_team: "ops",
+    });
+
+    const teamsAfter = JSON.parse(mock.store.get(TEAMS_KV_KEY) || "[]") as Array<Record<string, unknown>>;
+    const engAfter = teamsAfter.find((t) => t.id === "eng")!;
+    expect(engAfter).toMatchObject({
+      id: "eng",
+      name: "Custom Engineering",
+      gateway_id: "eng-custom",
+      gateway_base_url: "https://custom.example/v1",
+      models: ["gpt-4o-mini"],
+    });
+    expect(engAfter.is_default).toBeUndefined();
+    expect(teamsAfter.find((t) => t.id === "ops")?.is_default).toBe(true);
+    expect(teamsAfter.find((t) => t.id === "manual-only")).toBeDefined();
+    expect(mock.store.has(teamSecretKey("eng"))).toBe(true);
+
+    const asgnAfter = JSON.parse(mock.store.get(ASSIGNMENTS_KV_KEY) || "{}");
+    expect(asgnAfter.users).toEqual({
+      "manual@example.com": "manual-only",
+      "alice@example.com": "ops",
+    });
+    expect(asgnAfter.domains).toEqual({ "example.com": "eng" });
+    expect(asgnAfter.default).toBe("ops");
+
+    // Sync button hidden standalone, shown with X-AF-Sync-Available: 1
+    const standaloneHtml = await (
+      await worker.fetch(
+        new Request("http://internal/admin/teams", { headers: { "X-AF-Admin": "1" } }),
+        env
+      )
+    ).text();
+    expect(standaloneHtml).not.toContain("Sync Roles from Agent Flare");
+
+    const integratedHtml = await (
+      await worker.fetch(
+        new Request("http://internal/admin/teams?synced=1", {
+          headers: {
+            "X-AF-Admin": "1",
+            "X-AF-Admin-Prefix": "/__af/admin/ai",
+            "X-AF-Sync-Available": "1",
+          },
+        }),
+        env
+      )
+    ).text();
+    expect(integratedHtml).toContain("Sync Roles from Agent Flare");
+    expect(integratedHtml).toContain('action="/__af/admin/ai/sync-from-agent-flare"');
+    expect(integratedHtml).toContain("Synced roles and assignments from Agent Flare.");
+  });
 });
