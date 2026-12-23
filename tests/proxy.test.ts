@@ -1508,7 +1508,10 @@ describe("security remediations", () => {
   });
 
   it("syncs roles non-destructively via POST /admin/sync-teams and toggles sync button via X-AF-Sync-Available", async () => {
-    const { env, mock } = await createEnv();
+    const { env, mock } = await createEnv({}, {
+      [TEAMS_KV_KEY]: "[]",
+      [ASSIGNMENTS_KV_KEY]: JSON.stringify({ users: {}, domains: {} }),
+    });
 
     // Rejects missing X-AF-Admin
     const unauth = await worker.fetch(
@@ -1552,7 +1555,7 @@ describe("security remediations", () => {
     });
 
     // Customize existing team + add manual team + token + manual user assignment
-    const teams = JSON.parse(mock.store.get(TEAMS_KV_KEY) || "[]") as Array<Record<string, unknown>>;
+    const teams = JSON.parse(String(mock.store.get(TEAMS_KV_KEY) ?? "[]")) as Array<Record<string, unknown>>;
     const eng = teams.find((t) => t.id === "eng")!;
     eng.name = "Custom Engineering";
     eng.gateway_id = "eng-custom";
@@ -1561,7 +1564,7 @@ describe("security remediations", () => {
     teams.push({ id: "manual-only", name: "Manual Only", gateway_id: "manual-gw" });
     mock.store.set(TEAMS_KV_KEY, JSON.stringify(teams));
     await putSealedToken(mock.kv, TEST_MASTER_KEY, teamSecretKey("eng"), "keep-eng-secret");
-    const asgn = JSON.parse(mock.store.get(ASSIGNMENTS_KV_KEY) || "{}");
+    const asgn = JSON.parse(String(mock.store.get(ASSIGNMENTS_KV_KEY) ?? "{}"));
     asgn.users["manual@example.com"] = "manual-only";
     mock.store.set(ASSIGNMENTS_KV_KEY, JSON.stringify(asgn));
 
@@ -1595,7 +1598,7 @@ describe("security remediations", () => {
       default_team: "ops",
     });
 
-    const teamsAfter = JSON.parse(mock.store.get(TEAMS_KV_KEY) || "[]") as Array<Record<string, unknown>>;
+    const teamsAfter = JSON.parse(String(mock.store.get(TEAMS_KV_KEY) ?? "[]")) as Array<Record<string, unknown>>;
     const engAfter = teamsAfter.find((t) => t.id === "eng")!;
     expect(engAfter).toMatchObject({
       id: "eng",
@@ -1609,7 +1612,7 @@ describe("security remediations", () => {
     expect(teamsAfter.find((t) => t.id === "manual-only")).toBeDefined();
     expect(mock.store.has(teamSecretKey("eng"))).toBe(true);
 
-    const asgnAfter = JSON.parse(mock.store.get(ASSIGNMENTS_KV_KEY) || "{}");
+    const asgnAfter = JSON.parse(String(mock.store.get(ASSIGNMENTS_KV_KEY) ?? "{}"));
     expect(asgnAfter.users).toEqual({
       "manual@example.com": "manual-only",
       "alice@example.com": "ops",
