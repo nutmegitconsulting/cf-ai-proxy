@@ -1,0 +1,25 @@
+{
+  // cf-ai-proxy: curated AI Gateway proxy for DevSandbox (vscode) and AgentSandbox (hermes).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-ai-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-18",
+  // No public entry. Reached via Service Binding from agent-flare and cf-dev-sandbox.
+  "workers_dev": false,
+  "preview_urls": false,
+  "upload_source_maps": true,
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    {
+      "binding": "MODEL_CATALOG_KV",
+      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+    }
+  ],
+  "vars": {
+    "AI_GATEWAY_ACCOUNT_ID": "REPLACE_ACCOUNT_ID",
+    "AI_GATEWAY_DEFAULT_ID": "REPLACE_GATEWAY_ID",
+    "AI_GATEWAY_BASE_URL": "https://gateway.ai.cloudflare.com/v1/REPLACE_ACCOUNT_ID/REPLACE_GATEWAY_ID/compat",
+    "DEFAULT_MODEL_CATALOG_JSON": "[]"
+  }
+  // Secret MASTER_KEY: used to encrypt/decrypt per-team and per-user AI Gateway tokens in KV.
+}
