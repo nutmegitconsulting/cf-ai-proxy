@@ -211,22 +211,34 @@ function pickTeam(
   };
 }
 
-function pickGateway(
+export function isValidHttpsUrl(raw: string): boolean {
+  try {
+    return new URL(raw).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function pickGateway(
   userRule: UserGatewayRule | undefined,
   team: TeamRule | null,
   base: BaseConfig,
   env: EffectiveEnv
-): { gateway: string; baseUrl: string; gatewaySource: GatewaySource } {
+): { gateway: string; baseUrl: string; gatewaySource: GatewaySource; customBaseUrl: boolean } {
   const accountId = env.AI_GATEWAY_ACCOUNT_ID?.trim();
   const defaultGatewayId = env.AI_GATEWAY_DEFAULT_ID?.trim();
   const envBaseUrl = env.AI_GATEWAY_BASE_URL?.trim().replace(/\/+$/, "");
 
   if (userRule?.gateway_base_url) {
-    return {
-      baseUrl: userRule.gateway_base_url.trim().replace(/\/+$/, ""),
-      gateway: userRule.gateway_id?.trim() || "custom",
-      gatewaySource: "user",
-    };
+    const normalized = userRule.gateway_base_url.trim().replace(/\/+$/, "");
+    if (isValidHttpsUrl(normalized)) {
+      return {
+        baseUrl: normalized,
+        gateway: userRule.gateway_id?.trim() || "custom",
+        gatewaySource: "user",
+        customBaseUrl: true,
+      };
+    }
   }
   if (userRule?.gateway_id && accountId) {
     const gw = userRule.gateway_id.trim();
@@ -234,15 +246,20 @@ function pickGateway(
       baseUrl: buildGatewayUrl(accountId, gw),
       gateway: gw,
       gatewaySource: "user",
+      customBaseUrl: false,
     };
   }
 
   if (team?.gateway_base_url) {
-    return {
-      baseUrl: team.gateway_base_url.trim().replace(/\/+$/, ""),
-      gateway: team.gateway_id?.trim() || team.id,
-      gatewaySource: "team",
-    };
+    const normalized = team.gateway_base_url.trim().replace(/\/+$/, "");
+    if (isValidHttpsUrl(normalized)) {
+      return {
+        baseUrl: normalized,
+        gateway: team.gateway_id?.trim() || team.id,
+        gatewaySource: "team",
+        customBaseUrl: true,
+      };
+    }
   }
   if (team?.gateway_id && accountId) {
     const gw = team.gateway_id.trim();
@@ -250,15 +267,20 @@ function pickGateway(
       baseUrl: buildGatewayUrl(accountId, gw),
       gateway: gw,
       gatewaySource: "team",
+      customBaseUrl: false,
     };
   }
 
   if (base.gateway_base_url) {
-    return {
-      baseUrl: base.gateway_base_url.trim().replace(/\/+$/, ""),
-      gateway: base.gateway_id?.trim() || "base",
-      gatewaySource: "base",
-    };
+    const normalized = base.gateway_base_url.trim().replace(/\/+$/, "");
+    if (isValidHttpsUrl(normalized)) {
+      return {
+        baseUrl: normalized,
+        gateway: base.gateway_id?.trim() || "base",
+        gatewaySource: "base",
+        customBaseUrl: true,
+      };
+    }
   }
   if (base.gateway_id && accountId) {
     const gw = base.gateway_id.trim();
@@ -266,14 +288,16 @@ function pickGateway(
       baseUrl: buildGatewayUrl(accountId, gw),
       gateway: gw,
       gatewaySource: "base",
+      customBaseUrl: false,
     };
   }
 
-  if (envBaseUrl) {
+  if (envBaseUrl && isValidHttpsUrl(envBaseUrl)) {
     return {
       baseUrl: envBaseUrl,
       gateway: defaultGatewayId || "default",
       gatewaySource: "env",
+      customBaseUrl: false,
     };
   }
   if (accountId && defaultGatewayId) {
@@ -281,20 +305,26 @@ function pickGateway(
       baseUrl: buildGatewayUrl(accountId, defaultGatewayId),
       gateway: defaultGatewayId,
       gatewaySource: "env",
+      customBaseUrl: false,
     };
   }
 
-  return { gateway: "", baseUrl: "", gatewaySource: "none" };
+  return { gateway: "", baseUrl: "", gatewaySource: "none", customBaseUrl: false };
 }
 
 async function resolveToken(
   env: EffectiveEnv,
   user: string,
   team: TeamRule | null,
+  gatewaySource: GatewaySource,
+  customBaseUrl: boolean,
   includeToken: boolean
 ): Promise<{ tokenSource: TokenSource; token: string | null }> {
   const kv = env.MODEL_CATALOG_KV;
   if (!kv) return { tokenSource: "none", token: null };
+
+  const allowTeam = !(gatewaySource === "user" && customBaseUrl);
+  const allowBase = !(customBaseUrl && (gatewaySource === "user" || gatewaySource === "team"));
 
   if (includeToken) {
     const masterKey = env.MASTER_KEY;
@@ -303,13 +333,15 @@ async function resolveToken(
     const userTok = await getSealedToken(kv, masterKey, userSecretKey(user)).catch(() => null);
     if (userTok) return { tokenSource: "user", token: userTok };
 
-    if (team) {
+    if (allowTeam && team) {
       const teamTok = await getSealedToken(kv, masterKey, teamSecretKey(team.id)).catch(() => null);
       if (teamTok) return { tokenSource: "team", token: teamTok };
     }
 
-    const baseTok = await getSealedToken(kv, masterKey, baseSecretKey()).catch(() => null);
-    if (baseTok) return { tokenSource: "base", token: baseTok };
+    if (allowBase) {
+      const baseTok = await getSealedToken(kv, masterKey, baseSecretKey()).catch(() => null);
+      if (baseTok) return { tokenSource: "base", token: baseTok };
+    }
 
     return { tokenSource: "none", token: null };
   }
@@ -317,10 +349,10 @@ async function resolveToken(
   if (await hasSealedToken(kv, userSecretKey(user))) {
     return { tokenSource: "user", token: null };
   }
-  if (team && (await hasSealedToken(kv, teamSecretKey(team.id)))) {
+  if (allowTeam && team && (await hasSealedToken(kv, teamSecretKey(team.id)))) {
     return { tokenSource: "team", token: null };
   }
-  if (await hasSealedToken(kv, baseSecretKey())) {
+  if (allowBase && (await hasSealedToken(kv, baseSecretKey()))) {
     return { tokenSource: "base", token: null };
   }
   return { tokenSource: "none", token: null };
@@ -347,7 +379,7 @@ export async function resolveEffective(
   const label = userRule?.label ?? options.label;
   const disabled = userRule?.disabled === true;
   const { team, teamSource } = pickTeam(user, label, userRule, teams, assignments);
-  const { gateway, baseUrl, gatewaySource } = pickGateway(userRule, team, base, env);
+  const { gateway, baseUrl, gatewaySource, customBaseUrl } = pickGateway(userRule, team, base, env);
 
   const models =
     team?.models && team.models.length > 0
@@ -358,6 +390,8 @@ export async function resolveEffective(
     env,
     user,
     team,
+    gatewaySource,
+    customBaseUrl,
     options.includeToken === true
   );
 

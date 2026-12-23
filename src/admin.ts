@@ -9,6 +9,7 @@ import {
   AssignmentsConfig,
   BaseConfig,
   EffectiveEnv,
+  isValidHttpsUrl,
   loadAssignments,
   loadBaseConfig,
   parseAssignmentsJson,
@@ -38,12 +39,16 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function resolvePrefix(request: Request): string {
+const ADMIN_PREFIX_RE = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/;
+
+export function resolvePrefix(request: Request): string {
   const raw = request.headers.get("X-AF-Admin-Prefix")?.trim();
-  if (!raw || !raw.startsWith("/") || /[\s"'<>]/.test(raw)) {
+  if (!raw) return "/admin";
+  const normalized = raw.replace(/\/+$/, "");
+  if (!normalized || !ADMIN_PREFIX_RE.test(normalized)) {
     return "/admin";
   }
-  return raw.replace(/\/+$/, "") || "/admin";
+  return normalized;
 }
 
 function htmlPage(
@@ -326,6 +331,22 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
     );
   }
 
+  const label = String(form.get("label") ?? "").trim();
+  const teamId = String(form.get("team_id") ?? "").trim();
+  const gatewayId = String(form.get("gateway_id") ?? "").trim();
+  const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
+  const disabled = form.get("disabled") === "1";
+
+  if (gatewayBaseUrl && !isValidHttpsUrl(gatewayBaseUrl)) {
+    return htmlPage(
+      "Invalid Gateway Base URL",
+      prefix,
+      "users",
+      `<p class="warn">Custom Gateway Base URL must be a valid https:// URL.</p><p><a href="${escapeHtml(`${prefix}/users?edit=${encodeURIComponent(user)}`)}">Back</a></p>`,
+      400
+    );
+  }
+
   const apiToken = String(form.get("api_token") ?? "").trim();
   const clearToken = form.get("clear_token") === "1";
   if (apiToken) {
@@ -342,12 +363,6 @@ async function handleUsersPost(request: Request, env: AdminEnv, prefix: string):
   } else if (clearToken) {
     await deleteSealedToken(env.MODEL_CATALOG_KV, userSecretKey(user));
   }
-
-  const label = String(form.get("label") ?? "").trim();
-  const teamId = String(form.get("team_id") ?? "").trim();
-  const gatewayId = String(form.get("gateway_id") ?? "").trim();
-  const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
-  const disabled = form.get("disabled") === "1";
 
   const rule: UserGatewayRule = {
     user,
@@ -534,6 +549,16 @@ async function handleTeamsPost(request: Request, env: AdminEnv, prefix: string):
   const apiToken = String(form.get("api_token") ?? "").trim();
   const clearToken = form.get("clear_token") === "1";
 
+  if (gatewayBaseUrl && !isValidHttpsUrl(gatewayBaseUrl)) {
+    return htmlPage(
+      "Invalid Gateway Base URL",
+      prefix,
+      "teams",
+      `<p class="warn">Custom Gateway Base URL must be a valid https:// URL.</p><p><a href="${escapeHtml(`${prefix}/teams?edit=${encodeURIComponent(id)}`)}">Back</a></p>`,
+      400
+    );
+  }
+
   if (apiToken) {
     if (!env.MASTER_KEY) {
       return htmlPage(
@@ -616,6 +641,16 @@ async function handleBasePost(request: Request, env: AdminEnv, prefix: string): 
   const gatewayBaseUrl = String(form.get("gateway_base_url") ?? "").trim().replace(/\/+$/, "");
   const apiToken = String(form.get("api_token") ?? "").trim();
   const clearToken = form.get("clear_token") === "1";
+
+  if (gatewayBaseUrl && !isValidHttpsUrl(gatewayBaseUrl)) {
+    return htmlPage(
+      "Invalid Gateway Base URL",
+      prefix,
+      "base",
+      `<p class="warn">Custom Default Gateway Base URL must be a valid https:// URL.</p><p><a href="${escapeHtml(`${prefix}/base`)}">Back</a></p>`,
+      400
+    );
+  }
 
   if (apiToken) {
     if (!env.MASTER_KEY) {

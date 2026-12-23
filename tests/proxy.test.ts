@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolvePrefix } from "../src/admin";
 import {
   CATALOG_CACHE_TTL_MS,
   CATALOG_KV_KEY,
@@ -11,11 +12,13 @@ import {
 import {
   ASSIGNMENTS_KV_KEY,
   BASE_KV_KEY,
+  isValidHttpsUrl,
+  pickGateway,
   resetAssignmentsCache,
   resetBaseCache,
   resolveEffective,
 } from "../src/effective";
-import worker, { Env } from "../src/index";
+import worker, { Env, MAX_INFERENCE_BODY_BYTES } from "../src/index";
 import {
   baseSecretKey,
   putSealedToken,
@@ -1049,5 +1052,398 @@ describe("admin UI (/admin/*)", () => {
     expect(html).toContain("base-gw");
     expect(html).not.toContain("base-tok");
     expect(html).not.toContain("eng-tok");
+  });
+});
+
+describe("security remediations", () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    resetCatalogCache();
+    resetUsersCache();
+    resetTeamsCache();
+    resetBaseCache();
+    resetAssignmentsCache();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("refuses to inherit team/base tokens for custom user.gateway_base_url", async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ id: "ok" }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env, mock } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([DEFAULT_TEAM]),
+        [USERS_KV_KEY]: JSON.stringify([
+          { user: "sub-custom", gateway_base_url: "https://custom.example/v1" },
+        ]),
+      }
+    );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, baseSecretKey(), "base-secret-token");
+
+    const effNoTok = await resolveEffective("sub-custom", env, { includeToken: false });
+    expect(effNoTok.gatewaySource).toBe("user");
+    expect(effNoTok.tokenSource).toBe("none");
+
+    const effWithTok = await resolveEffective("sub-custom", env, { includeToken: true });
+    expect(effWithTok.gatewaySource).toBe("user");
+    expect(effWithTok.tokenSource).toBe("none");
+    expect(effWithTok.token).toBeNull();
+
+    const blockedRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-custom" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(blockedRes.status).toBe(503);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Configuring an explicit user token allows the custom user gateway to succeed
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, userSecretKey("sub-custom"), "user-own-token");
+
+    const effUserTok = await resolveEffective("sub-custom", env, { includeToken: true });
+    expect(effUserTok.tokenSource).toBe("user");
+    expect(effUserTok.token).toBe("user-own-token");
+
+    const okRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-custom" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(okRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [targetUrl, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(targetUrl).toBe("https://custom.example/v1/chat/completions");
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer user-own-token");
+  });
+
+  it("refuses to inherit base token for custom team.gateway_base_url", async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ id: "ok" }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env, mock } = await createEnv(
+      {},
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([
+          {
+            id: "custom-team",
+            name: "Custom Team",
+            gateway_base_url: "https://team-custom.example/v1",
+            is_default: true,
+          },
+        ]),
+      },
+      false
+    );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, baseSecretKey(), "base-secret-token");
+
+    const effNoTok = await resolveEffective("sub-team-user", env, { includeToken: false });
+    expect(effNoTok.gatewaySource).toBe("team");
+    expect(effNoTok.tokenSource).toBe("none");
+
+    const effWithTok = await resolveEffective("sub-team-user", env, { includeToken: true });
+    expect(effWithTok.gatewaySource).toBe("team");
+    expect(effWithTok.tokenSource).toBe("none");
+    expect(effWithTok.token).toBeNull();
+
+    const blockedRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-team-user" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(blockedRes.status).toBe(503);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Configuring a team token allows the custom team gateway to succeed
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, teamSecretKey("custom-team"), "team-own-token");
+
+    const okRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-team-user" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(okRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [targetUrl, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(targetUrl).toBe("https://team-custom.example/v1/chat/completions");
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer team-own-token");
+  });
+
+  it("rejects non-HTTPS gateway_base_url in pickGateway and admin save handlers", async () => {
+    expect(isValidHttpsUrl("https://valid.example/v1")).toBe(true);
+    expect(isValidHttpsUrl("http://attacker.example/v1")).toBe(false);
+    expect(isValidHttpsUrl("javascript:alert(1)")).toBe(false);
+    expect(isValidHttpsUrl("not-a-url")).toBe(false);
+
+    const { env, mock } = await createEnv(
+      { AI_GATEWAY_BASE_URL: undefined, AI_GATEWAY_DEFAULT_ID: undefined },
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [TEAMS_KV_KEY]: JSON.stringify([]),
+      },
+      false
+    );
+
+    expect(
+      pickGateway(
+        { user: "u1", gateway_base_url: "http://attacker.example/v1" },
+        null,
+        {},
+        env
+      )
+    ).toEqual({
+      gateway: "",
+      baseUrl: "",
+      gatewaySource: "none",
+      customBaseUrl: false,
+    });
+
+    expect(
+      pickGateway(
+        undefined,
+        { id: "t1", name: "T1", gateway_base_url: "http://attacker.example/v1" },
+        {},
+        env
+      )
+    ).toEqual({
+      gateway: "",
+      baseUrl: "",
+      gatewaySource: "none",
+      customBaseUrl: false,
+    });
+
+    expect(
+      pickGateway(undefined, null, { gateway_base_url: "http://attacker.example/v1" }, env)
+    ).toEqual({
+      gateway: "",
+      baseUrl: "",
+      gatewaySource: "none",
+      customBaseUrl: false,
+    });
+
+    // /admin/users rejects http:// and does not persist token
+    const userForm = new FormData();
+    userForm.set("action", "save");
+    userForm.set("user", "u-bad");
+    userForm.set("gateway_base_url", "http://attacker.example/v1");
+    userForm.set("api_token", "should-not-be-saved");
+    const userRes = await worker.fetch(
+      new Request("http://internal/admin/users", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1" },
+        body: userForm,
+      }),
+      env
+    );
+    expect(userRes.status).toBe(400);
+    expect(mock.store.has(userSecretKey("u-bad"))).toBe(false);
+
+    // /admin/teams rejects http:// and does not persist token
+    const teamForm = new FormData();
+    teamForm.set("action", "save");
+    teamForm.set("id", "t-bad");
+    teamForm.set("name", "Bad Team");
+    teamForm.set("gateway_base_url", "http://attacker.example/v1");
+    teamForm.set("api_token", "should-not-be-saved");
+    const teamRes = await worker.fetch(
+      new Request("http://internal/admin/teams", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1" },
+        body: teamForm,
+      }),
+      env
+    );
+    expect(teamRes.status).toBe(400);
+    expect(mock.store.has(teamSecretKey("t-bad"))).toBe(false);
+
+    // /admin/base rejects http:// and does not persist token
+    const baseForm = new FormData();
+    baseForm.set("gateway_base_url", "http://attacker.example/v1");
+    baseForm.set("api_token", "should-not-be-saved");
+    const baseRes = await worker.fetch(
+      new Request("http://internal/admin/base", {
+        method: "POST",
+        headers: { "X-AF-Admin": "1" },
+        body: baseForm,
+      }),
+      env
+    );
+    expect(baseRes.status).toBe(400);
+    expect(mock.store.has(baseSecretKey())).toBe(false);
+  });
+
+  it("still allows base.gateway_base_url and team.gateway_id to use base token", async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ id: "ok" }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env, mock } = await createEnv(
+      { AI_GATEWAY_BASE_URL: undefined, AI_GATEWAY_DEFAULT_ID: undefined },
+      {
+        [CATALOG_KV_KEY]: JSON.stringify(SAMPLE_CATALOG),
+        [BASE_KV_KEY]: JSON.stringify({
+          gateway_id: "base-custom-gw",
+          gateway_base_url: "https://base-custom.example/v1",
+        }),
+        [TEAMS_KV_KEY]: JSON.stringify([
+          { id: "slug-team", name: "Slug Team", gateway_id: "slug-gw" },
+        ]),
+        [USERS_KV_KEY]: JSON.stringify([{ user: "sub-slug", team_id: "slug-team" }]),
+      },
+      false
+    );
+    await putSealedToken(mock.kv, TEST_MASTER_KEY, baseSecretKey(), "base-secret-token");
+
+    const effBase = await resolveEffective("sub-base", env, { includeToken: true });
+    expect(effBase.gatewaySource).toBe("base");
+    expect(effBase.tokenSource).toBe("base");
+    expect(effBase.token).toBe("base-secret-token");
+
+    const baseRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-base" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(baseRes.status).toBe(200);
+
+    const effSlug = await resolveEffective("sub-slug", env, { includeToken: true });
+    expect(effSlug.gatewaySource).toBe("team");
+    expect(effSlug.tokenSource).toBe("base");
+    expect(effSlug.token).toBe("base-secret-token");
+
+    const slugRes = await worker.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AF-User": "sub-slug" },
+        body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      }),
+      env
+    );
+    expect(slugRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("strictly validates X-AF-Admin-Prefix and falls back to /admin on invalid prefixes", async () => {
+    const invalidPrefixes = [
+      "//evil.com",
+      "/admin/../evil",
+      "/admin%2f..",
+      "/admin?x=1",
+      "http://evil.com",
+      "/admin\"onclick=alert(1)",
+      "/admin space",
+      "/",
+    ];
+
+    const { env } = await createEnv();
+
+    for (const bad of invalidPrefixes) {
+      expect(
+        resolvePrefix(new Request("http://internal/admin/users", { headers: { "X-AF-Admin-Prefix": bad } }))
+      ).toBe("/admin");
+
+      const res = await worker.fetch(
+        new Request("http://internal/admin/users", {
+          headers: { "X-AF-Admin": "1", "X-AF-Admin-Prefix": bad },
+        }),
+        env
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('href="/admin/users"');
+      expect(html).toContain('action="/admin/users"');
+      if (bad !== "/") {
+        expect(html).not.toContain(bad);
+      }
+    }
+
+    expect(
+      resolvePrefix(
+        new Request("http://internal/admin/users", {
+          headers: { "X-AF-Admin-Prefix": "/__af/admin/ai/" },
+        })
+      )
+    ).toBe("/__af/admin/ai");
+  });
+
+  it("rejects oversized /v1/* payloads with 413 for both Content-Length and chunked streams", async () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { env } = await createEnv();
+
+    for (const path of ["/v1/chat/completions", "/v1/responses"]) {
+      // Fast-path: Content-Length exceeds MAX_INFERENCE_BODY_BYTES
+      const clRes = await worker.fetch(
+        new Request(`https://cf-aig-proxy.dev${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(MAX_INFERENCE_BODY_BYTES + 1),
+            "X-AF-User": "sub-big",
+          },
+          body: JSON.stringify({ model: "gpt-4o-mini" }),
+        }),
+        env
+      );
+      expect(clRes.status).toBe(413);
+      const clJson = (await clRes.json()) as { error: { message: string; type: string } };
+      expect(clJson.error.type).toBe("invalid_request_error");
+      expect(clJson.error.message).toBe("request body too large");
+
+      // Streaming path: no Content-Length, chunks exceed MAX_INFERENCE_BODY_BYTES
+      const chunkSize = 1024 * 1024;
+      const numChunks = 11; // 11 MiB > 10 MiB
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= numChunks) {
+            controller.close();
+            return;
+          }
+          sent += 1;
+          controller.enqueue(new Uint8Array(chunkSize));
+        },
+      });
+      const req = new Request(`https://cf-aig-proxy.dev${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AF-User": "sub-big",
+        },
+        body: stream,
+        duplex: "half",
+      } as RequestInit & { duplex: "half" });
+      expect(req.headers.get("Content-Length")).toBeNull();
+
+      const streamRes = await worker.fetch(req, env);
+      expect(streamRes.status).toBe(413);
+      const streamJson = (await streamRes.json()) as { error: { message: string; type: string } };
+      expect(streamJson.error.type).toBe("invalid_request_error");
+      expect(streamJson.error.message).toBe("request body too large");
+    }
+
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -6,6 +6,67 @@ export interface Env extends EffectiveEnv, AdminEnv {}
 
 export type ProxySurface = "hermes" | "vscode" | "unknown";
 
+export const MAX_INFERENCE_BODY_BYTES = 10 * 1024 * 1024;
+
+type ReadJsonBodyResult =
+  | { ok: true; value: unknown }
+  | { ok: false; status: 400 | 413; error: string };
+
+async function readJsonBodyWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<ReadJsonBodyResult> {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    const parsedLength = Number(contentLengthHeader.trim());
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return { ok: false, status: 413, error: "request body too large" };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: false, status: 400, error: "invalid JSON body" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 413, error: "request body too large" };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch {
+    return { ok: false, status: 400, error: "invalid JSON body" };
+  }
+
+  if (totalBytes === 0) {
+    return { ok: false, status: 400, error: "invalid JSON body" };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(new TextDecoder().decode(merged)) };
+  } catch {
+    return { ok: false, status: 400, error: "invalid JSON body" };
+  }
+}
+
 function openAiError(status: number, message: string, type = "invalid_request_error"): Response {
   return new Response(
     JSON.stringify({
@@ -118,12 +179,11 @@ async function handleProxyCompletion(
     return openAiError(500, "AI gateway is not configured", "server_error");
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return openAiError(400, "invalid JSON body");
+  const parsedBody = await readJsonBodyWithLimit(request, MAX_INFERENCE_BODY_BYTES);
+  if (!parsedBody.ok) {
+    return openAiError(parsedBody.status, parsedBody.error, "invalid_request_error");
   }
+  const body = parsedBody.value;
 
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return openAiError(400, "request body must be a JSON object");
